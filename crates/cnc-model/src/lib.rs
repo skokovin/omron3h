@@ -17,7 +17,9 @@
 //! - [`hex_recipe`] — импорт HEX-рецептов `Rolling/Recipe/Recipe hakkı/*`
 //!   (плоская сетка 4-символьных полей, знаковый i16/10);
 //! - [`ybc_csv`] — экспорт/импорт CSV `ybc/*.csv` (исправленный выбор радиуса kalıp);
-//! - [`alarm_log`] — журнал аварий `Rolling/ALARMS/<YYYY>/<M>Ay/GunDD` (записи 22 B).
+//! - [`alarm_log`] — журнал аварий `Rolling/ALARMS/<YYYY>/<M>Ay/GunDD` (записи 22 B);
+//! - [`lraclr`] — проекция «бинарный рецепт → команды станка» (`Lraclr`,
+//!   аналог `LRACLR` из ftd; TASK9).
 //!
 //! Источник истины по форматам — `./docs/RECIPE_FORMATS.md`, `./docs/VB_PROTOCOL_MAP.md`,
 //! `./docs/PCAP_SUMMARY.md` и реальные файлы `/home/user1/omron/machine` (READ-ONLY).
@@ -28,6 +30,7 @@ pub mod alarm_log;
 pub mod binary_recipe;
 pub mod error;
 pub mod hex_recipe;
+pub mod lraclr;
 pub mod machine;
 pub mod ybc_csv;
 
@@ -35,6 +38,7 @@ pub use alarm_log::{alarm_log_path, AlarmEntry};
 pub use binary_recipe::BinaryRecipe;
 pub use error::ModelError;
 pub use hex_recipe::{DelmePolicy, HexHeader, HexImportOptions, HexRecipe};
+pub use lraclr::{mold_radius, recipe_to_lraclr, step_to_lraclr, Lraclr};
 pub use machine::{
     axis_io_high_word, bool32_from_u32, bool32_to_u32, percent_to_speed, program_end_index,
     speed_to_percent, AxisRow, AxisStatusView, BukumStep, IoStatusView, ManualSettings,
