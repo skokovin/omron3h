@@ -17,6 +17,11 @@
 //!   (`PlcConfig::default`, NX102 `192.168.250.1:44818`).
 //!
 //! Безопасность: поллер строго READ-ONLY (`PlcConfig::read_only = true`).
+//!
+//! 3D-превью трубы (TASK14): `Camera3d` + `DirectionalLight` в общей сцене;
+//! меш строится из программы гибки (`cnc_hmi::pipe_preview` →
+//! `cnc_model::pipe3d`) с кэшем перестроек; egui-панель «Önizleme 3D»
+//! прозрачная — 3D-сцена просвечивает под egui-оверлеем.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +34,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use cnc_hmi::form_main::{FormMainAssets, FormMainState, draw_form_main, load_form_main_assets};
 use cnc_hmi::layout;
 use cnc_hmi::otomatik_screen::{OtomatikScreenAction, ScreenSource, draw_otomatik_screen};
+use cnc_hmi::pipe_preview::{PipeScene, pipe_preview_system};
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
 use cnc_plc::poller::{PlcConfig, PlcPoller};
 use cnc_plc::tags::PollScreen;
@@ -42,10 +48,6 @@ enum Screen {
     /// Экран «Otomatik Çalışma» (VB FormOtomatik, TASK12).
     Otomatik,
 }
-
-/// Источник данных экрана Otomatik (TASK12/13: статический срез или поллер).
-#[derive(Resource)]
-struct OtomatikSource(ScreenSource);
 
 /// Цель подключения ПЛК из CLI (TASK13).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +223,7 @@ fn app_ui_system(
     mut contexts: EguiContexts,
     assets: Res<FormMainAssets>,
     mut screen: ResMut<Screen>,
-    source: Res<OtomatikSource>,
+    source: Res<ScreenSource>,
     mut state: ResMut<FormMainState>,
     mut exit_events: MessageWriter<AppExit>,
     mut fonts_ready: Local<bool>,
@@ -257,8 +259,7 @@ fn app_ui_system(
                 egui::Id::new("otomatik_root"),
                 egui::UiBuilder::new().max_rect(viewport),
             );
-            if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(&mut ui, &source.0)
-            {
+            if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(&mut ui, &source) {
                 println!("[App] Кнопка «Menü» → возврат на FormMain");
                 *screen = Screen::FormMain;
             }
@@ -266,9 +267,17 @@ fn app_ui_system(
     }
 }
 
-/// Startup: камера (egui рисуется через рендер-пасс камеры) и загрузка assets.
+/// Startup: 3D-камера (TASK14: труба «Önizleme 3D») + свет; egui рисуется
+/// поверх (пасс bevy_egui идёт после `Core3dSystems::PostProcess`).
 fn setup(mut commands: Commands) {
-    commands.spawn(Camera2d);
+    // Полноэкранная перспективная камера; позиция/ориентация — автокадрирование
+    // по описывающей сфере трубы в `pipe_preview_system` (первый кадр).
+    commands.spawn((Camera3d::default(), Transform::default()));
+    // Направленный свет чуть спереди-сверху (как эталон v2); фоновый
+    // `GlobalAmbientLight` (brightness 80) включён дефолтом.
+    let mut light = Transform::default();
+    light.look_at(Vec3::new(-0.4, -0.7, -0.6), Vec3::Y);
+    commands.spawn((DirectionalLight::default(), light));
 }
 
 fn main() -> anyhow::Result<()> {
@@ -286,7 +295,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.08, 0.08, 0.1)))
-        .insert_resource(OtomatikSource(source))
+        .insert_resource(source)
         .add_plugins(
             DefaultPlugins
                 .set(WindowPlugin {
@@ -318,7 +327,10 @@ fn main() -> anyhow::Result<()> {
         .add_plugins(EguiPlugin::default())
         .init_resource::<FormMainState>()
         .init_resource::<Screen>()
+        .init_resource::<PipeScene>()
         .add_systems(Startup, (setup, load_form_main_assets))
+        // 3D-превью трубы (TASK14): перестроение по кэшу + фиксированная камера.
+        .add_systems(Update, pipe_preview_system)
         // Отрисовка egui — в контекст-пассе bevy_egui (не Update!).
         .add_systems(EguiPrimaryContextPass, app_ui_system);
     app.run();

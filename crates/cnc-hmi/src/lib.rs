@@ -22,7 +22,12 @@
 //!   (модель экрана из TASK10); источник модели — [`otomatik_screen::ScreenSource`]:
 //!   `Static` (демо/тесты) или `Live` (TASK13: `PlcPoller` из `cnc-plc` →
 //!   `PlcSnapshot` → модель, каждый кадр UI).
+//! - [`pipe_preview`] — 3D-окно «Önizleme 3D» (TASK14): строки программы →
+//!   `cnc_model::pipe3d` (осевая линия + свип трубы) → bevy-меш с кэшем
+//!   перестроек и фиксированной камерой; отрисовка в общей 3D-сцене
+//!   (egui-панель превью прозрачная).
 
 pub mod form_main;
 pub mod layout;
 pub mod otomatik_screen;
+pub mod pipe_preview;

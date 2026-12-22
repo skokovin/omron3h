@@ -23,6 +23,9 @@
 //! - [`alarm_log`] — журнал аварий `Rolling/ALARMS/<YYYY>/<M>Ay/GunDD` (записи 22 B);
 //! - [`lraclr`] — проекция «бинарный рецепт → команды станка» (`Lraclr`,
 //!   аналог `LRACLR` из ftd; TASK9).
+//! - [`pipe3d`] — 3D-геометрия трубы из команд станка: [`pipe_path`] (путь из
+//!   прямых/дуг, кинематика ftd) и [`tube_mesh`] (watertight-сетка трубы с
+//!   внешними нормалями для 3D-рендера; TASK14).
 //!
 //! Источник истины по форматам — `./docs/RECIPE_FORMATS.md`, `./docs/VB_PROTOCOL_MAP.md`,
 //! `./docs/PCAP_SUMMARY.md` и реальные файлы `/home/user1/omron/machine` (READ-ONLY).
@@ -36,6 +39,7 @@ pub mod hex_recipe;
 pub mod lraclr;
 pub mod machine;
 pub mod otomatik;
+pub mod pipe3d;
 pub mod ybc_csv;
 
 pub use alarm_log::{alarm_log_path, AlarmEntry};
@@ -52,4 +56,5 @@ pub use machine::{
     SETTINGS_COLS, SETTINGS_ROWS,
 };
 pub use otomatik::{status_text, AxisView, ButtonStates, OtomatikModel, ProgOp, ProgRow};
+pub use pipe3d::{path_length, pipe_path, tube_mesh, PipeSeg, TubeMesh, DEFAULT_BEND_RADIUS};
 pub use ybc_csv::{YbcProgram, YbcStep};

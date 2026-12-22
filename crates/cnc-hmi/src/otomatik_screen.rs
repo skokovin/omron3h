@@ -1,6 +1,6 @@
 //! Экран «Otomatik Çalışma» — egui-скелет (TASK12) по эталону
 //! `docs/ui/otomatik_screen_reference.png` (v2): тёмная тема, панели
-//! (строка статуса / таблица программы / заглушка 3D-превью / панель осей /
+//! (строка статуса / таблица программы / 3D-превью TASK14 / панель осей /
 //! панель кнопок).
 //!
 //! Модуль двухслойный:
@@ -32,6 +32,7 @@
 
 use std::sync::Arc;
 
+use bevy::prelude::Resource;
 use bevy_egui::egui;
 use cnc_model::machine::{
     AXIS_STATUS_COLS, AXIS_STATUS_ROWS, BOOL32_LEN, BUKUM_COLS, PAR_SETTINGS_COLS,
@@ -103,7 +104,7 @@ pub const SCREEN_HEIGHT: f32 = 729.0;
 pub const STATUS_BAR: LayoutRect = LayoutRect::new(0.0, 0.0, 1024.0, 36.0);
 /// Левая панель — таблица программы.
 pub const PROGRAM_PANEL: LayoutRect = LayoutRect::new(10.0, 44.0, 252.0, 556.0);
-/// Центр — панель «Önizleme 3D» (заглушка).
+/// Центр — панель «Önizleme 3D»: прозрачная (внутри 3D-сцена bevy, TASK14).
 pub const PREVIEW_PANEL: LayoutRect = LayoutRect::new(272.0, 44.0, 478.0, 556.0);
 /// Правая панель — «Otomatik Mod» (4 оси).
 pub const AXES_PANEL: LayoutRect = LayoutRect::new(760.0, 44.0, 254.0, 556.0);
@@ -153,6 +154,24 @@ pub fn panel_specs() -> [PanelSpec; 3] {
             title: AXES_TITLE,
             rect: AXES_PANEL,
         },
+    ]
+}
+
+/// Прямоугольники фона экрана: всё КРОМЕ панели «Önizleme 3D» — в области
+/// панели просвечивает 3D-сцена bevy (TASK14: камера за egui-пассом, панель
+/// рисуется без заливки). Четыре прямоугольника вокруг [`PREVIEW_PANEL`].
+#[must_use]
+pub fn background_rects() -> [LayoutRect; 4] {
+    let p = PREVIEW_PANEL;
+    [
+        // Сверху от панели.
+        LayoutRect::new(0.0, 0.0, SCREEN_WIDTH, p.y),
+        // Снизу от панели.
+        LayoutRect::new(0.0, p.bottom(), SCREEN_WIDTH, SCREEN_HEIGHT - p.bottom()),
+        // Слева от панели.
+        LayoutRect::new(0.0, p.y, p.x, p.height),
+        // Справа от панели.
+        LayoutRect::new(p.right(), p.y, SCREEN_WIDTH - p.right(), p.height),
     ]
 }
 
@@ -376,7 +395,10 @@ pub fn bottom_button_caption(kind: BottomButtonKind, buttons: &ButtonStates) -> 
 /// `Live` — поллер ПЛК (TASK13): каждый кадр UI читает последний снимок
 /// ([`PlcPoller::snapshot`] — `Arc<RwLock<_>>`, чтение без блокировок в кадре)
 /// и строит [`OtomatikModel`] через [`model_from_snapshot`].
-#[derive(Clone)]
+///
+/// `Resource` — чтобы храниться в Bevy-ресурсах (Send + Sync: внутри
+/// `Arc<PlcPoller>`).
+#[derive(Clone, Resource)]
 pub enum ScreenSource {
     /// Статический срез модели (TASK12). Бокс — выравнивание размера
     /// вариантов (`clippy::large_enum_variant`).
@@ -630,15 +652,11 @@ pub fn draw_otomatik_screen(
     let model = source.model();
     let mut action = None;
 
-    // Фон экрана.
-    ui.painter().rect_filled(
-        egui::Rect::from_two_pos(
-            egui::pos2(0.0, 0.0),
-            egui::pos2(SCREEN_WIDTH, SCREEN_HEIGHT),
-        ),
-        0.0,
-        BG,
-    );
+    // Фон экрана: непрозрачные прямоугольники вокруг панели «Önizleme 3D» —
+    // в её области просвечивает 3D-сцена (TASK14).
+    for rect in background_rects() {
+        ui.painter().rect_filled(egui_rect(rect), 0.0, BG);
+    }
 
     // --- Строка статуса -----------------------------------------------------
     ui.painter()
@@ -857,8 +875,15 @@ pub fn draw_otomatik_screen(
         PROGRAM_FOOTER,
     );
 
-    // --- Центр: заглушка «Önizleme 3D» ---------------------------------------
-    draw_panel(ui, PREVIEW_PANEL);
+    // --- Центр: 3D-превью «Önizleme 3D» (TASK14) -----------------------------
+    // Панель без заливки: рамка по периметру, внутри — 3D-сцена (Camera3d
+    // за egui-пассом; фон за панелью вырезан в `background_rects`).
+    ui.painter().rect_stroke(
+        egui_rect(PREVIEW_PANEL),
+        6.0,
+        egui::Stroke::new(1.0, PANEL_BORDER),
+        egui::epaint::StrokeKind::Middle,
+    );
     draw_text(
         ui,
         PREVIEW_PANEL.x + 10.0,
@@ -880,25 +905,6 @@ pub fn draw_otomatik_screen(
         4.0,
         egui::Stroke::new(1.5, PANEL_BORDER),
         egui::epaint::StrokeKind::Middle,
-    );
-    let center = frame_rect.center();
-    draw_text(
-        ui,
-        center.x,
-        center.y - 10.0,
-        egui::Align2::CENTER_CENTER,
-        16.0,
-        TEXT_DIM,
-        "3D-превью — TASK14",
-    );
-    draw_text(
-        ui,
-        center.x,
-        center.y + 12.0,
-        egui::Align2::CENTER_CENTER,
-        12.0,
-        TEXT_DIM,
-        "заглушка: рамка + подпись",
     );
     // Бейдж «3D» в правом нижнем углу рамки.
     let badge = egui::Rect::from_min_size(
