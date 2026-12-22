@@ -10,8 +10,15 @@
 
 ## 2. Фрейминг
 SendRRData: iface(4)+timeout(2)+itemcount(2)+items (0x0000 Null + 0x00B2 Unconnected Data/CIP).
-CIP-запрос: svc+pathsize(слова)+path+data; ответ: svc|0x80+status+addl_size+addl+pathsize+path+data.
+CIP-запрос: svc+pathsize(слова)+path+data; ответ (общий вид по спецификации): svc|0x80+status+addl_size+addl+pathsize+path+data.
 Путь: `91 [len][name]` — символ; `80 03` — simple (3 слова = 6 B: offset u32 LE + chunk u16 LE); `28 xx` — селектор элемента.
+
+**Уточнение для NX102 (TASK2)**: у фактических ответов ПЛК общий вид выше сокращён:
+- в ответе `0xCC` (reply на чтение `0x4C`) **байт 3 (`additional_status_size`) = 0** —
+  дополнительного статуса нет (`CC 00 00 00` = svc + status u16 LE + addl_size 0);
+- в ответе `0x4C`/`0xCC` **вообще нет полей `pathsize`/path**: после addl_size сразу идут
+  `data_type u16 LE` + данные (см. также уточнение 4 TASK1 ниже). Формула со
+  pathsize+path описывает спецификацию CIP, но не поведение NX102.
 
 ## 3. CIP-сервисы
 | svc | назначение | кол-во |

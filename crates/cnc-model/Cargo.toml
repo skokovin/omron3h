@@ -1,0 +1,11 @@
+[package]
+name = "cnc-model"
+description = "Предметная модель станка 217 CNC32R3 + кодеки рецептов/CSV/ALARMS (TASK2 omron3h), без сети"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
