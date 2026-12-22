@@ -188,6 +188,13 @@ pub struct MockOptions {
     /// например `AxisStatus(9,1)=2, (9,2)=0` — гейт движения проходит) без
     /// засорения write-path. Дефолт — пусто.
     pub cell_overrides: Vec<((String, usize, usize), f64)>,
+    /// Начальное содержимое 2D-массивов (TASK18): `(тег, байты массива
+    /// row-major LREAL)` накладываются на базовую БД **до** запуска потока
+    /// сервера (например, реальная программа рецепта в `BukumData`/`Settings`
+    /// для `--mock`: live-превью Otomatik рисует настоящую трубу). Это базовое
+    /// значение — последующие записи `0x4D` по-прежнему имеют приоритет при
+    /// чтении (в отличие от [`Self::cell_overrides`]). Дефолт — пусто.
+    pub initial_arrays: Vec<(String, Vec<u8>)>,
 }
 
 impl Default for MockOptions {
@@ -204,6 +211,21 @@ impl Default for MockOptions {
             fault_after_writes: None,
             reject_chunked_writes: false,
             cell_overrides: Vec::new(),
+            initial_arrays: Vec::new(),
+        }
+    }
+}
+
+/// Начальные массивы (TASK18, `MockOptions::initial_arrays`): перетирают
+/// базовые байты 2D-массива, если тег существует и длина совпадает.
+/// Неизвестные теги / несовпадение длины игнорируются — mock — отладочный
+/// стенд, падать из-за него приложение не должно.
+fn apply_initial_arrays(db: &mut MockDb, initial: &[(String, Vec<u8>)]) {
+    for (tag, bytes) in initial {
+        if let Some(base) = db.arrays.get_mut(tag.as_str()) {
+            if base.len() == bytes.len() {
+                base.copy_from_slice(bytes);
+            }
         }
     }
 }
@@ -1305,7 +1327,11 @@ impl MockPlc {
         listener.set_nonblocking(true)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let session_counter = Arc::new(AtomicU32::new(0x0001_0000));
-        let db = Arc::new(build_db(options.manual_settings_dims));
+        // Базовая БД + начальные массивы (TASK18) — до запуска потока сервера,
+        // чтобы не было гонок с читателями.
+        let mut db = build_db(options.manual_settings_dims);
+        apply_initial_arrays(&mut db, &options.initial_arrays);
+        let db = Arc::new(db);
         let options = Arc::new(options);
         // Счётчик обработанных запросов (динамический сценарий): общий для
         // всех соединений имитатора.
@@ -1502,6 +1528,47 @@ mod tests {
             db.scalars[TAG_SELECTIONS],
             Scalar::Bool32(0x0080_02AE)
         ));
+    }
+
+    /// TASK18: `apply_initial_arrays` перетирает базовые ячейки 2D-массива
+    /// (программа рецепта в `BukumData`), игнорирует неизвестные теги и
+    /// несовпадение длины (не паникует).
+    #[test]
+    fn initial_arrays_replace_base_cells() {
+        let mut db = build_db((32, 5));
+        let cols = db.dims[TAG_BUKUM_DATA].1;
+        let len = db.arrays[TAG_BUKUM_DATA].len();
+        // Программа с единственной ненулевой ячейкой (3, 7) = 42.0.
+        let mut program = vec![0u8; len];
+        let off = (3 * cols + 7) * 8;
+        program[off..off + 8].copy_from_slice(&42.0f64.to_le_bytes());
+
+        apply_initial_arrays(&mut db, &[(TAG_BUKUM_DATA.to_owned(), program)]);
+
+        let base = &db.arrays[TAG_BUKUM_DATA];
+        assert_eq!(
+            f64::from_le_bytes(base[off..off + 8].try_into().unwrap()),
+            42.0
+        );
+        // Базовая формула больше не действует: ячейка вне инъекции — нуль.
+        assert_eq!(
+            f64::from_le_bytes(base[0..8].try_into().unwrap()),
+            0.0,
+            "вне инъекции ячейка должна быть нулевой"
+        );
+
+        // Неизвестный тег и несовпадение длины — молча игнорируются.
+        apply_initial_arrays(
+            &mut db,
+            &[
+                ("NoSuchTag".to_owned(), vec![0u8; 8]),
+                (TAG_BUKUM_DATA.to_owned(), vec![0u8; 3]),
+            ],
+        );
+        assert_eq!(
+            f64::from_le_bytes(db.arrays[TAG_BUKUM_DATA][0..8].try_into().unwrap()),
+            0.0
+        );
     }
 
     #[test]

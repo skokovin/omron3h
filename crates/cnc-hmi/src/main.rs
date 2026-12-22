@@ -48,7 +48,7 @@
 //! `Selections` все-True (старое поведение VB); по умолчанию — честно из
 //! файла.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,11 +62,13 @@ use cnc_hmi::layout;
 use cnc_hmi::otomatik_screen::{OtomatikScreenAction, ScreenSource, draw_otomatik_screen};
 use cnc_hmi::pipe_preview::{PipeScene, RecipePreviewData, pipe_preview_system};
 use cnc_hmi::recete_screen::{ReceteAction, ReceteUi, draw_recete_screen};
+use cnc_hmi::recipe_list::{RecipeStatus, scan_recipe_dir};
 use cnc_hmi::recipe_load::SelectionsMode;
 use cnc_hmi::write_path::{FieldLog, FieldOp, WriteUi};
+use cnc_model::binary_recipe::parse_binary_recipe;
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
 use cnc_plc::poller::{PlcConfig, PlcPoller};
-use cnc_plc::tags::PollScreen;
+use cnc_plc::tags::{PollScreen, TAG_BUKUM_DATA, TAG_SETTINGS};
 
 /// Активный экран приложения (FormMain ↔ Otomatik ↔ Reçete; TASK12/17).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +130,8 @@ fn usage() {
         "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]] [--recipe-dir <path>] [--legacy-selections] [--field-write]"
     );
     println!("  --mock [<addr>]  in-process MockPlc (dynamic) на loopback;");
+    println!("                   BukumData/Settings из первого валидного рецепта");
+    println!("                   (live-превью = реальная труба);");
     println!("                   с адресом — подключение к внешнему mock-plc");
     println!("  --addr <addr>    реальный ПЛК (ip:port)");
     println!("  --field-write    РАЗРЕШИТЬ записи в ПЛК (write-path);");
@@ -299,12 +303,58 @@ fn plc_config_for(target: &PlcTarget) -> anyhow::Result<PlcConfig> {
     }
 }
 
+/// Программа/параметры для in-process MockPlc (TASK18): первый валидный
+/// рецепт каталога (`--recipe-dir`/дефолт) → сырые массивы `BukumData`
+/// (50×20 LREAL) и `Settings` (20×20) для [`MockOptions::initial_arrays`].
+/// Возвращает (массивы, имя рецепта или `None` — валидных рецептов нет /
+/// файл не парсится; тогда mock остаётся с формулой-заглушкой).
+fn mock_program_arrays(recipe_dir: &Path) -> (Vec<(String, Vec<u8>)>, Option<String>) {
+    let scan = scan_recipe_dir(recipe_dir);
+    let Some(entry) = scan
+        .entries
+        .iter()
+        .find(|entry| entry.status == RecipeStatus::Valid)
+    else {
+        return (Vec::new(), None);
+    };
+    let Ok(bytes) = std::fs::read(&entry.path) else {
+        return (Vec::new(), None);
+    };
+    let Ok(recipe) = parse_binary_recipe(&bytes) else {
+        return (Vec::new(), None);
+    };
+    let arrays = vec![
+        (TAG_BUKUM_DATA.to_owned(), flatten_lreal(&recipe.bukum_rows)),
+        (TAG_SETTINGS.to_owned(), flatten_lreal(&recipe.settings)),
+    ];
+    (arrays, Some(entry.name.clone()))
+}
+
+/// 2D-таблица LREAL → байты row-major (представление массива в ПЛК,
+/// как в [`cnc_plc`] `MockDb::arrays`).
+fn flatten_lreal<const N: usize>(rows: &[[f64; N]]) -> Vec<u8> {
+    rows.iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
 /// Живой источник экрана Otomatik (TASK13): poller + (опционально) in-process
 /// `MockPlc`, который должен жить всё время работы приложения.
-fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Option<MockPlc>)> {
+fn build_screen_source(
+    target: &PlcTarget,
+    recipe_dir: &Path,
+) -> anyhow::Result<(ScreenSource, Option<MockPlc>)> {
     let (config, mock) = match target {
         // --mock без адреса: in-process MockPlc (dynamic) на loopback.
         PlcTarget::InProcessMock => {
+            // TASK18: mock грузит реальную программу первого валидного рецепта
+            // (`BukumData`/`Settings`) — live-превью Otomatik рисует настоящую
+            // трубу, а не вырожденный «диск» из формулы-константы мока.
+            let (initial_arrays, recipe_name) = mock_program_arrays(recipe_dir);
+            if let Some(name) = &recipe_name {
+                println!("[App] --mock: BukumData/Settings из рецепта «{name}»");
+            }
             let mock = anyhow::Context::context(
                 MockPlc::start_with_options(
                     "127.0.0.1:0",
@@ -314,6 +364,7 @@ fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Opti
                         // mock принимает записи 0x4D и эхоит их (дефолт
                         // MockOptions — false; реальный ПЛК не затрагивается).
                         accept_writes: true,
+                        initial_arrays,
                         ..MockOptions::default()
                     },
                 ),
@@ -510,9 +561,15 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(path.is_file(), "asset не найден: {}", path.display());
     }
 
+    // Каталог рецептов (TASK17/18): резолвится ДО источника экрана —
+    // in-process MockPlc грузит программу первого валидного рецепта в
+    // BukumData/Settings (live-превью Otomatik = реальная труба).
+    let recipe_dir = cli.recipe_dir.unwrap_or_else(layout::default_recipe_dir);
+    println!("[App] каталог рецептов: {}", recipe_dir.display());
+
     // Живой источник экрана Otomatik (TASK13). `mock` держится в `main`,
     // чтобы in-process `MockPlc` жил всё время работы приложения.
-    let (source, mock) = build_screen_source(&cli.target)?;
+    let (source, mock) = build_screen_source(&cli.target, &recipe_dir)?;
 
     // Write-path (TASK15): конфигурация подключения — у поллера (write-path
     // использует ОТДЕЛЬНОЕ CIP-соединение к тому же адресу; поллер остаётся
@@ -562,17 +619,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Экран Reçete (TASK17): каталог рецептов (`--recipe-dir`; дефолт —
-    // HMI-ПК станка `C:\Rolling\Recipe`) и режим Selections
-    // (`--legacy-selections` — старое поведение VB, иначе честно из файла).
-    let recipe_dir = cli.recipe_dir.unwrap_or_else(layout::default_recipe_dir);
+    // Экран Reçete (TASK17): режим Selections (`--legacy-selections` —
+    // старое поведение VB, иначе честно из файла). Каталог рецептов уже
+    // зарезолвлен выше (нужен и моку — TASK18).
     let selections_mode = if cli.legacy_selections {
         println!("[App] --legacy-selections: Selections все-True (legacy-поведение VB)");
         SelectionsMode::LegacyAllTrue
     } else {
         SelectionsMode::Honest
     };
-    println!("[App] каталог рецептов: {}", recipe_dir.display());
     let recete_ui = ReceteUi::new(recipe_dir, selections_mode);
 
     let mut app = App::new();
@@ -756,5 +811,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// TASK18: mock-программа из первого валидного рецепта — оба массива
+    /// (`BukumData` 50×20, `Settings` 20×20) и значения совпадают с рецептом.
+    #[test]
+    fn mock_program_arrays_loads_first_valid_recipe() {
+        let dir = layout::default_recipe_dir();
+        let (arrays, name) = mock_program_arrays(&dir);
+        let name = name.expect("в репозитории есть валидные рецепты (assets/recipe)");
+        assert!(!name.is_empty());
+        assert_eq!(arrays.len(), 2, "BukumData + Settings");
+        assert_eq!(arrays[0].0, TAG_BUKUM_DATA);
+        assert_eq!(arrays[0].1.len(), 50 * 20 * 8, "BukumData 50×20 LREAL");
+        assert_eq!(arrays[1].0, TAG_SETTINGS);
+        assert_eq!(arrays[1].1.len(), 20 * 20 * 8, "Settings 20×20 LREAL");
+
+        // Сверка значений: первая ненулевая ячейка рецепта == первая
+        // ненулевая ячейка массива (row-major LREAL).
+        let scan = scan_recipe_dir(&dir);
+        let entry = scan
+            .entries
+            .iter()
+            .find(|entry| entry.status == RecipeStatus::Valid)
+            .expect("валидный рецепт");
+        let recipe = parse_binary_recipe(&std::fs::read(&entry.path).expect("чтение рецепта"))
+            .expect("рецепт парсится");
+        let expected = recipe
+            .bukum_rows
+            .iter()
+            .flatten()
+            .find(|value| **value != 0.0)
+            .copied();
+        let got = arrays[0]
+            .1
+            .chunks(8)
+            .map(|cell| f64::from_le_bytes(cell.try_into().expect("8 байт")))
+            .find(|value| *value != 0.0);
+        assert_eq!(expected, got, "первая ненулевая ячейка совпадает");
     }
 }
