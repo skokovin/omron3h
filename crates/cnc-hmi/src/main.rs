@@ -12,11 +12,13 @@ use cnc_hmi::form_main::{FormMainAssets, FormMainState, draw_form_main, load_for
 use cnc_hmi::layout;
 
 /// Система экрана FormMain: шрифты один раз, затем отрисовка кадра.
-/// Клик по любой кнопке — только лог и сохранение id в [`FormMainState`].
+/// Клик по любой кнопке — лог и сохранение id в [`FormMainState`];
+/// клик по «Çıkış» дополнительно шлёт [`AppExit::Success`] (закрытие окна).
 fn form_main_ui_system(
     mut contexts: EguiContexts,
     assets: Res<FormMainAssets>,
     mut state: ResMut<FormMainState>,
+    exit_events: MessageWriter<AppExit>,
     mut fonts_ready: Local<bool>,
 ) {
     if !*fonts_ready {
@@ -29,7 +31,7 @@ fn form_main_ui_system(
         }
         return;
     }
-    if let Some(id) = draw_form_main(&mut contexts, &assets) {
+    if let Some(id) = draw_form_main(&mut contexts, &assets, exit_events) {
         state.last_clicked = Some(id);
     }
 }

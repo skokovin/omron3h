@@ -129,7 +129,7 @@ const PANEL_BUTTONS: [(&str, &str, &str); 10] = [
     ("Button8", "İzleme Sayfası", "İzleme"),
     ("Button9", "Şifre İşlemleri", "Şifre"),
     ("Button10", "Parametreler", "Parametreler"),
-    ("Button1", "Çıkış", "Çıkış"),
+    ("Button1", "Çıkış", EXIT_BUTTON_TAG),
 ];
 
 /// 10 кнопок правой панели (вертикальная стопка 314×64).
@@ -187,6 +187,32 @@ pub const LANG_RUSSIAN_BUTTON: ButtonSpec = ButtonSpec {
 /// Скрытая в VB кнопка «български» (Button11) сюда не входит.
 pub fn language_buttons() -> [ButtonSpec; 3] {
     [LANG_FLAG_BUTTON, LANG_ENGLISH_BUTTON, LANG_RUSSIAN_BUTTON]
+}
+
+// ---------------------------------------------------------------------------
+// Действия кнопок (TASK7): чистое отображение Tag → действие.
+// ---------------------------------------------------------------------------
+
+/// Tag кнопки «Çıkış» (Button1) — единственный тег с действием на данный момент.
+pub const EXIT_BUTTON_TAG: &str = "Çıkış";
+
+/// Действие кнопки FormMain. Пока единственное — штатное завершение приложения
+/// (`AppExit::Success`); действия остальных кнопок появятся в будущих тасках.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainButtonAction {
+    /// Закрыть окно и завершить приложение.
+    Exit,
+}
+
+/// Отображение Tag кнопки (VB Tag) в действие.
+/// Tag «Çıkış» → [`MainButtonAction::Exit`], все остальные теги (9 кнопок
+/// панели и языковые «1»/«2»/«3») → `None` — кнопка инертна (клик только логируется).
+pub fn button_action(tag: &str) -> Option<MainButtonAction> {
+    if tag == EXIT_BUTTON_TAG {
+        Some(MainButtonAction::Exit)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +382,58 @@ mod tests {
             "нет флага: {}",
             asset_file_path(FLAG_ASSET).display()
         );
+    }
+
+    // --- Действия кнопок (TASK7) -------------------------------------------
+
+    #[test]
+    fn button_action_exit_only_for_cikis_tag() {
+        // Tag «Çıkış» — единственное действие: Exit.
+        assert_eq!(button_action(EXIT_BUTTON_TAG), Some(MainButtonAction::Exit));
+        assert_eq!(button_action("Çıkış"), Some(MainButtonAction::Exit));
+    }
+
+    #[test]
+    fn button_action_none_for_other_panel_tags() {
+        // Остальные 9 тегов панели — инертные кнопки (действие появится позже).
+        for tag in [
+            "Otomatik",
+            "Manuel",
+            "Büküm Ayarları",
+            "Reçete",
+            "Ayarlar",
+            "Alarmlar",
+            "İzleme",
+            "Şifre",
+            "Parametreler",
+        ] {
+            assert_eq!(button_action(tag), None, "тег панели: {}", tag);
+        }
+    }
+
+    #[test]
+    fn button_action_none_for_language_tags() {
+        // Языковые кнопки («1» — флаг TR, «2» — English, «3» — Pусский)
+        // инертны: смена языка — будущий таск (решение пользователя).
+        for tag in ["1", "2", "3"] {
+            assert_eq!(button_action(tag), None, "языковой тег: {}", tag);
+        }
+    }
+
+    #[test]
+    fn button_action_covers_all_thirteen_tags() {
+        // Все 13 тегов кнопок (10 панели + 3 языковых): Exit только у «Çıkış».
+        let tags: Vec<&str> = panel_buttons()
+            .iter()
+            .map(|b| b.tag)
+            .chain(language_buttons().iter().map(|b| b.tag))
+            .collect();
+        assert_eq!(tags.len(), 13);
+        let exits: Vec<&str> = tags
+            .iter()
+            .filter(|tag| button_action(tag) == Some(MainButtonAction::Exit))
+            .copied()
+            .collect();
+        assert_eq!(exits, vec!["Çıkış"]);
     }
 }

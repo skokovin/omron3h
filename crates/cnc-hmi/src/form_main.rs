@@ -3,7 +3,8 @@
 //!
 //! Фон растягивается на всё окно (ImageLayout.Stretch-аналог), справа —
 //! панель из 10 кнопок, сверху — 3 кнопки языков и шильдик модели.
-//! Все кнопки ИНЕРТНЫЕ: клик только пишет в лог; переходы на формы,
+//! Кнопка «Çıkış» (Tag «Çıkış») штатно завершает приложение (`AppExit`);
+//! остальные кнопки ИНЕРТНЫЕ: клик только пишет в лог; переходы на формы,
 //! смена языка и работа с ПЛК — будущие таски.
 
 use std::sync::Arc;
@@ -90,12 +91,27 @@ fn egui_rect(rect: LayoutRect) -> egui::Rect {
 /// Полные UV-координаты (вся картинка) — для Stretch-растяжения.
 const FULL_UV: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
-/// Лог нажатия кнопки (единственное действие кнопок в TASK6).
+/// Лог нажатия кнопки (TASK6; действие «Çıkış» обрабатывается отдельно).
 fn log_button_click(spec: &ButtonSpec) {
     println!(
         "[FormMain] Нажата кнопка {}: «{}» (Tag: {}) — действие в будущих тасках",
         spec.id, spec.label, spec.tag
     );
+}
+
+/// Диспетчер действия кнопки по её Tag (TASK7): Tag «Çıkış» → штатное
+/// завершение приложения (`AppExit::Success`, окно закрывается, процесс
+/// завершается без зависаний — AppExit обрабатывает Bevy). Остальные теги
+/// → `None`: кнопка инертна (клик только логируется; действия — будущие таски).
+///
+/// Примечание: в Bevy 0.20 `AppExit` — сообщение, поэтому используется
+/// `MessageWriter::write` (аналог `EventWriter::send` до 0.20; тот же приём
+/// в референсе ftd).
+fn dispatch_button_action(tag: &str, exit_events: &mut MessageWriter<AppExit>) {
+    if layout::button_action(tag) == Some(layout::MainButtonAction::Exit) {
+        println!("[FormMain] Кнопка «Çıkış»: завершение приложения (AppExit)");
+        exit_events.write(AppExit::Success);
+    }
 }
 
 /// Кнопка правой панели: текст Bold Italic, точный rect, классический вид.
@@ -148,9 +164,12 @@ fn draw_language_button(
 
 /// Отрисовка всего экрана FormMain (вызывается каждый кадр).
 /// Возвращает id последней нажатой кнопки (None — кнопок не нажимали).
+/// Tag «Çıkış» через [`layout::button_action`] даёт действие Exit:
+/// отправляется [`AppExit::Success`] (штатное закрытие окна и процесса).
 pub fn draw_form_main(
     contexts: &mut EguiContexts,
     assets: &FormMainAssets,
+    mut exit_events: MessageWriter<AppExit>,
 ) -> Option<&'static str> {
     // Дескрипторы текстур для egui (Strong — удерживают assets живыми).
     let background_texture =
@@ -178,14 +197,17 @@ pub fn draw_form_main(
     for spec in layout::panel_buttons() {
         if let Some(id) = draw_panel_button(&mut ui, &spec) {
             log_button_click(&spec);
+            dispatch_button_action(spec.tag, &mut exit_events);
             clicked = Some(id);
         }
     }
 
     // Кнопки языков (Button11 «български» скрыт в VB — не рисуем).
+    // Их теги («1»/«2»/«3») → None: смена языка — будущий таск.
     for spec in layout::language_buttons() {
         if let Some(id) = draw_language_button(&mut ui, &spec, flag_texture) {
             log_button_click(&spec);
+            dispatch_button_action(spec.tag, &mut exit_events);
             clicked = Some(id);
         }
     }
