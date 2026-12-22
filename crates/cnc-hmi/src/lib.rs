@@ -19,7 +19,9 @@
 //! - [`form_main`] — отрисовка экрана в egui и его assets/состояние;
 //! - [`otomatik_screen`] — egui-скелет экрана «Otomatik Çalışma» (TASK12):
 //!   чистые layout-спеки + отрисовка по [`cnc_model::otomatik::OtomatikModel`]
-//!   (модель экрана из TASK10).
+//!   (модель экрана из TASK10); источник модели — [`otomatik_screen::ScreenSource`]:
+//!   `Static` (демо/тесты) или `Live` (TASK13: `PlcPoller` из `cnc-plc` →
+//!   `PlcSnapshot` → модель, каждый кадр UI).
 
 pub mod form_main;
 pub mod layout;

@@ -10,8 +10,9 @@
 //!   (цвета — `egui::Color32`, тоже чистые данные).
 //!
 //! Модель экрана — [`cnc_model::otomatik::OtomatikModel`] (TASK10); источник
-//! модели — [`ScreenSource`] (в TASK12 только `Static(OtomatikModel)`; `Live`
-//! с поллером и MockPlc появится в TASK13).
+//! модели — [`ScreenSource`]: `Static(OtomatikModel)` (TASK12, демо/тесты) или
+//! `Live { poller }` (TASK13: `PlcSnapshot` поллера → [`model_from_snapshot`]
+//! → модель — каждый кадр UI читает последний снимок, без блокировок в кадре).
 //!
 //! Решения (фиксированы в Log протокола TASK12):
 //! - таблица программы и полоски скоростей рисуются вручную через
@@ -24,6 +25,12 @@
 //!   при прокрутке — TASK13+);
 //! - у кнопки Reset нет read-back-тега в ПЛК → состояние всегда «не нажата»,
 //!   стиль — danger (красная рамка/текст).
+//!
+//! Решения TASK13 (индикатор связи): точка + короткий текст («Connected»,
+//! «Error», …) в строке статуса справа от счётчиков; RTT-средний — тем же
+//! текстом; для `Static` индикатор не рисуется (источника связи нет).
+
+use std::sync::Arc;
 
 use bevy_egui::egui;
 use cnc_model::machine::{
@@ -31,6 +38,8 @@ use cnc_model::machine::{
     PAR_SETTINGS_ROWS,
 };
 use cnc_model::otomatik::{ButtonStates, OtomatikModel, ProgOp, status_text};
+use cnc_plc::poller::PlcPoller;
+use cnc_plc::tags::{PlcSnapshot, PlcStatus, RttStats};
 
 use crate::layout::LayoutRect;
 
@@ -361,22 +370,121 @@ pub fn bottom_button_caption(kind: BottomButtonKind, buttons: &ButtonStates) -> 
 // Источник модели экрана
 // ---------------------------------------------------------------------------
 
-/// Источник данных экрана Otomatik. В TASK12 — только статический срез
-/// (демо/тесты); `Live` (поллер + MockPlc, 100 мс) появится в TASK13.
-#[derive(Debug, Clone)]
+/// Источник данных экрана Otomatik.
+///
+/// `Static` — статический срез модели (TASK12: демо/тесты);
+/// `Live` — поллер ПЛК (TASK13): каждый кадр UI читает последний снимок
+/// ([`PlcPoller::snapshot`] — `Arc<RwLock<_>>`, чтение без блокировок в кадре)
+/// и строит [`OtomatikModel`] через [`model_from_snapshot`].
+#[derive(Clone)]
 pub enum ScreenSource {
-    /// Статический срез модели (TASK12).
-    Static(OtomatikModel),
+    /// Статический срез модели (TASK12). Бокс — выравнивание размера
+    /// вариантов (`clippy::large_enum_variant`).
+    Static(Box<OtomatikModel>),
+    /// Живой источник (TASK13): `PlcSnapshot` → [`model_from_snapshot`].
+    Live {
+        /// Поллер ПЛК (фон-поток, `Arc<RwLock<SharedState>>` внутри);
+        /// `Send + Sync` — может храниться в ресурсе Bevy.
+        poller: Arc<PlcPoller>,
+    },
 }
 
 impl ScreenSource {
-    /// Срез модели для отрисовки.
+    /// Срез модели для отрисовки (владеющий): `Static` — копия,
+    /// `Live` — модель из последнего снимка поллера.
     #[must_use]
-    pub fn model(&self) -> &OtomatikModel {
+    pub fn model(&self) -> OtomatikModel {
         match self {
-            ScreenSource::Static(model) => model,
+            Self::Static(model) => (**model).clone(),
+            Self::Live { poller } => model_from_snapshot(&poller.snapshot()),
         }
     }
+
+    /// Статус связи ПЛК (TASK13 — индикатор в строке статуса);
+    /// `None` для [`ScreenSource::Static`] (источника связи нет).
+    #[must_use]
+    pub fn plc_status(&self) -> Option<PlcStatus> {
+        match self {
+            Self::Static(_) => None,
+            Self::Live { poller } => Some(poller.status()),
+        }
+    }
+
+    /// RTT-статистика быстрого цикла опроса (TASK13); `None` для `Static`.
+    #[must_use]
+    pub fn plc_rtt(&self) -> Option<RttStats> {
+        match self {
+            Self::Static(_) => None,
+            Self::Live { poller } => Some(poller.rtt()),
+        }
+    }
+}
+
+/// Сборка [`OtomatikModel`] из снимка поллера (TASK13 — склейка cnc-plc →
+/// cnc-model).
+///
+/// Каждый блок — `Option` (как в [`PlcSnapshot`]): `None` = блок ещё не
+/// прочитан → модель получает дефолты ([`OtomatikModel::default`]-ветки
+/// [`OtomatikModel::from_plc`]); UI не падает до первого полного снимка.
+#[must_use]
+pub fn model_from_snapshot(snap: &PlcSnapshot) -> OtomatikModel {
+    OtomatikModel::from_plc(
+        snap.aktif_adim,
+        snap.adim_bukum,
+        snap.bukum_data.as_deref(),
+        snap.axis_status.as_deref(),
+        snap.selections.as_ref(),
+        snap.par_settings.as_deref(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Индикатор связи (TASK13)
+// ---------------------------------------------------------------------------
+
+/// Центр точки индикатора связи (строка статуса).
+pub const LINK_DOT_X: f32 = 806.0;
+/// Y центра точки индикатора связи.
+pub const LINK_DOT_Y: f32 = 18.0;
+/// Радиус точки индикатора связи.
+pub const LINK_DOT_RADIUS: f32 = 4.5;
+/// X текста индикатора связи.
+pub const LINK_TEXT_X: f32 = 816.0;
+/// Максимальная длина текста индикатора в символах (обрезка с «…»).
+pub const LINK_LABEL_MAX_CHARS: usize = 20;
+
+/// Число/текст индикатора связи: цвет + короткий лейбл (чистые данные —
+/// юнит-тесты без GUI). RTT-средний добавляется, только если есть замеры.
+#[must_use]
+pub fn link_indicator(status: &PlcStatus, rtt: Option<RttStats>) -> (egui::Color32, String) {
+    let rtt_part = match rtt {
+        Some(stats) if stats.count > 0 => format!(", RTT {:.1}ms", stats.avg_ms()),
+        _ => String::new(),
+    };
+    let label = match status {
+        PlcStatus::Connected { .. } => format!("Connected{rtt_part}"),
+        PlcStatus::Connecting => format!("Connecting{rtt_part}"),
+        PlcStatus::Disconnected => "Disconnected".to_owned(),
+        PlcStatus::Error(message) => truncate_label(&format!("Error: {message}")),
+    };
+    let color = match status {
+        PlcStatus::Connected { .. } => STATUS_GREEN,
+        PlcStatus::Connecting => TEXT_GOLD,
+        PlcStatus::Disconnected => BTN_GRAY,
+        PlcStatus::Error(_) => DANGER_RED,
+    };
+    (color, label)
+}
+
+/// Обрезка лейбла до [`LINK_LABEL_MAX_CHARS`] символов с многоточием
+/// (счёт по символам, не байтам).
+fn truncate_label(label: &str) -> String {
+    if label.chars().count() <= LINK_LABEL_MAX_CHARS {
+        return label.to_owned();
+    }
+    let mut out: String = label.chars().take(LINK_LABEL_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
 }
 
 /// Демо-модель, повторяющая эталон v2: 13 строк программы (активная 6),
@@ -569,7 +677,7 @@ pub fn draw_otomatik_screen(
     );
     draw_text(
         ui,
-        520.0,
+        470.0,
         11.0,
         egui::Align2::LEFT_TOP,
         13.0,
@@ -578,7 +686,7 @@ pub fn draw_otomatik_screen(
     );
     draw_text(
         ui,
-        640.0,
+        585.0,
         11.0,
         egui::Align2::LEFT_TOP,
         13.0,
@@ -587,13 +695,33 @@ pub fn draw_otomatik_screen(
     );
     draw_text(
         ui,
-        770.0,
+        700.0,
         11.0,
         egui::Align2::LEFT_TOP,
         13.0,
         TEXT_DIM,
         &format!("Çevrim: {:.1} s", model.cycle_time),
     );
+
+    // Индикатор связи (TASK13): только для live-источника — цветная точка +
+    // короткий статус (Connected/Connecting/Disconnected/Error + RTT).
+    if let Some(status) = source.plc_status() {
+        let (color, label) = link_indicator(&status, source.plc_rtt());
+        ui.painter().add(egui::epaint::CircleShape::filled(
+            egui::pos2(LINK_DOT_X, LINK_DOT_Y),
+            LINK_DOT_RADIUS,
+            color,
+        ));
+        draw_text(
+            ui,
+            LINK_TEXT_X,
+            11.0,
+            egui::Align2::LEFT_TOP,
+            11.0,
+            color,
+            &label,
+        );
+    }
 
     // Кнопка возврата на FormMain (аналог MenuExit).
     let menu_clicked = ui
@@ -636,7 +764,7 @@ pub fn draw_otomatik_screen(
             name,
         );
     }
-    let rows = program_row_specs(model);
+    let rows = program_row_specs(&model);
     let visible = rows.len().min(PROGRAM_MAX_VISIBLE_ROWS);
     for spec in rows.iter().take(visible) {
         let rect = egui_rect(spec.rect);
@@ -1128,8 +1256,140 @@ mod tests {
     #[test]
     fn screen_source_static_returns_model() {
         let model = demo_model();
-        let source = ScreenSource::Static(model.clone());
-        assert_eq!(source.model(), &model);
+        let source = ScreenSource::Static(Box::new(model.clone()));
+        assert_eq!(source.model(), model);
+        // Статический источник не имеет связи (TASK13 — индикатор только у Live).
+        assert_eq!(source.plc_status(), None);
+        assert_eq!(source.plc_rtt(), None);
+    }
+
+    // --- TASK13: сборка модели из снимка поллера ---
+
+    #[test]
+    fn model_from_snapshot_all_none_is_default() {
+        // Пока поллер не прочитал ни одного блока — модель дефолтная,
+        // UI не падает (ветки `None` из [`OtomatikModel::from_plc`]).
+        let snap = PlcSnapshot::new();
+        let model = model_from_snapshot(&snap);
+        assert_eq!(model, OtomatikModel::default());
+        assert!(model.program_rows.is_empty());
+        assert_eq!(model.active_row, 0);
+        assert!(model.buttons.otomatik);
+        assert!(!model.buttons.adim);
+        assert!(!model.buttons.nc && !model.buttons.malafa && !model.buttons.mengene);
+    }
+
+    #[test]
+    fn model_from_snapshot_partial_blocks() {
+        // Прочитан только axis_status: оси заполнены, программа пуста,
+        // кнопки — дефолты (Adim_Bukum/Selections ещё не прочитаны).
+        let mut snap = PlcSnapshot::new();
+        let mut axis = vec![0.0; AXIS_STATUS_ROWS * AXIS_STATUS_COLS];
+        axis[0] = 12.5; // позиция Araba
+        snap.axis_status = Some(axis);
+        let model = model_from_snapshot(&snap);
+        assert!(model.program_rows.is_empty());
+        assert_eq!(model.axes[0].position, 12.5);
+        // par_settings = None → база скорости 0 → 0% (защита от деления).
+        assert_eq!(model.axes[0].speed_percent, 0.0);
+        assert!(model.buttons.otomatik);
+        assert_eq!(model.active_row, 0);
+    }
+
+    #[test]
+    fn model_from_snapshot_full_blocks() {
+        let mut snap = PlcSnapshot::new();
+        snap.aktif_adim = Some(3);
+        snap.adim_bukum = Some(true);
+        let mut bukum = vec![0.0; 2 * BUKUM_COLS];
+        bukum[0] = 1.0; // строка 0: Büküm
+        bukum[BUKUM_COLS] = 16.0; // строка 1: Son
+        snap.bukum_data = Some(bukum);
+        let mut axis = vec![0.0; AXIS_STATUS_ROWS * AXIS_STATUS_COLS];
+        axis[0] = 100.0; // позиция Araba (AxisStatus(0,0))
+        axis[1] = 100.0; // скорость Araba (AxisStatus(0,1))
+        axis[9 * AXIS_STATUS_COLS + 1] = 2.0; // статус «Otomatik Start»
+        snap.axis_status = Some(axis);
+        let mut selections = [false; BOOL32_LEN];
+        selections[0] = true;
+        selections[2] = true;
+        snap.selections = Some(selections);
+        let mut par = vec![0.0; PAR_SETTINGS_ROWS * PAR_SETTINGS_COLS];
+        par[0] = 200.0; // база скорости Araba
+        par[5 * PAR_SETTINGS_COLS + 10] = 777.0; // общий счётчик
+        snap.par_settings = Some(par);
+
+        let model = model_from_snapshot(&snap);
+        assert_eq!(model.program_rows.len(), 2);
+        assert_eq!(model.program_rows[0].op, ProgOp::Bukum);
+        assert_eq!(model.program_rows[1].op, ProgOp::Son);
+        assert_eq!(model.active_row, 3);
+        assert_eq!(model.axes[0].position, 100.0);
+        assert_eq!(model.axes[0].speed_percent, 50.0); // 100 * 100 / 200
+        assert_eq!(model.status_code, 2);
+        assert_eq!(status_text(model.status_code), "Otomatik Start");
+        assert_eq!(model.total_counter, 777.0);
+        assert!(model.buttons.adim);
+        assert!(!model.buttons.otomatik);
+        assert!(model.buttons.nc && !model.buttons.malafa && model.buttons.mengene);
+    }
+
+    // --- TASK13: индикатор связи ---
+
+    /// Тестовая идентификация NX102 (как отвечает ListIdentity мока).
+    fn test_identity() -> cnc_plc::eip::IdentityInfo {
+        cnc_plc::eip::IdentityInfo {
+            vendor_id: 0x0019,
+            device_type: 0x000C,
+            product_code: 1000,
+            revision_major: 2,
+            revision_minor: 9,
+            serial_number: 0x0012_3456,
+            product_name: "NX102-1200".to_owned(),
+        }
+    }
+
+    #[test]
+    fn link_indicator_variants() {
+        let connected = PlcStatus::Connected {
+            identity: test_identity(),
+            session: 1,
+        };
+        // Connected без RTT-статистики — только текст статуса.
+        let (color, label) = link_indicator(&connected, None);
+        assert_eq!(color, STATUS_GREEN);
+        assert_eq!(label, "Connected");
+
+        // Connected + RTT: средний из двух замеров (10 + 30) / 2 = 20 мс.
+        let mut rtt = RttStats::default();
+        rtt.observe(std::time::Duration::from_millis(10));
+        rtt.observe(std::time::Duration::from_millis(30));
+        let (color, label) = link_indicator(&connected, Some(rtt));
+        assert_eq!(color, STATUS_GREEN);
+        assert_eq!(label, "Connected, RTT 20.0ms");
+
+        // Connecting — жёлтый; Disconnected — серый; Error — красный.
+        let (color, label) = link_indicator(&PlcStatus::Connecting, None);
+        assert_eq!(color, TEXT_GOLD);
+        assert_eq!(label, "Connecting");
+        let (color, label) = link_indicator(&PlcStatus::Disconnected, Some(rtt));
+        assert_eq!(color, BTN_GRAY);
+        assert_eq!(label, "Disconnected");
+        let (color, label) = link_indicator(&PlcStatus::Error("boom".to_owned()), None);
+        assert_eq!(color, DANGER_RED);
+        assert_eq!(label, "Error: boom");
+    }
+
+    #[test]
+    fn link_indicator_error_label_truncated() {
+        let long = "x".repeat(100);
+        let (_, label) = link_indicator(&PlcStatus::Error(long), None);
+        assert_eq!(label.chars().count(), LINK_LABEL_MAX_CHARS);
+        assert!(label.starts_with("Error: "));
+        assert!(label.ends_with('…'));
+        // Короткий лейбл не обрезается.
+        let (_, label) = link_indicator(&PlcStatus::Error("boom".to_owned()), None);
+        assert_eq!(label, "Error: boom");
     }
 
     #[test]
@@ -1138,7 +1398,7 @@ mod tests {
         // спецификациям не паникует.
         let ctx = egui::Context::default();
         crate::form_main::setup_fonts(&ctx);
-        let source = ScreenSource::Static(demo_model());
+        let source = ScreenSource::Static(Box::new(demo_model()));
         let mut action_seen = false;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(ui, &source) {
@@ -1156,7 +1416,7 @@ mod tests {
         // Пустая модель (дефолт): без строк и без паник.
         let ctx = egui::Context::default();
         crate::form_main::setup_fonts(&ctx);
-        let source = ScreenSource::Static(OtomatikModel::default());
+        let source = ScreenSource::Static(Box::<OtomatikModel>::default());
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = draw_otomatik_screen(ui, &source);
         });

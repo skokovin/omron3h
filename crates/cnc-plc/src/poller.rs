@@ -16,19 +16,19 @@ use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
 use crate::cip::{self, CipError, DEFAULT_CHUNK_SIZE};
 use crate::eip::{EipClient, EipError, IdentityInfo};
 use crate::tags::{
-    PlcSnapshot, PlcStatus, PollScreen, AXIS_STATUS_BYTES, BUKUM_DATA_BYTES, PAR_SETTINGS_BYTES,
-    SETTINGS_BYTES, TAG_ADIM_BUKUM, TAG_AKTIF_ADIM, TAG_ARABA_INPUTS, TAG_ARABA_OUTPUTS,
-    TAG_AXIS_STATUS, TAG_BUKUM_DATA, TAG_CARPA_DURUM, TAG_KAGA_S_S_INPUTS, TAG_KAGA_S_S_OUTPUTS,
-    TAG_KAGA_Y_A_INPUTS, TAG_KAGA_Y_A_OUTPUTS, TAG_MANUAL_AXIS, TAG_MANUAL_SETTINGS,
-    TAG_NX_INPUT_W0, TAG_NX_OUTPUT_W0, TAG_PAR_SELECTIONS, TAG_PAR_SETTINGS, TAG_ROTASYON_INPUTS,
-    TAG_ROTASYON_OUTPUTS, TAG_SELECTIONS, TAG_SETTINGS, TAG_TOPLAM_BORU_BOYU,
+    PlcSnapshot, PlcStatus, PollScreen, RttStats, AXIS_STATUS_BYTES, BUKUM_DATA_BYTES,
+    PAR_SETTINGS_BYTES, SETTINGS_BYTES, TAG_ADIM_BUKUM, TAG_AKTIF_ADIM, TAG_ARABA_INPUTS,
+    TAG_ARABA_OUTPUTS, TAG_AXIS_STATUS, TAG_BUKUM_DATA, TAG_CARPA_DURUM, TAG_KAGA_S_S_INPUTS,
+    TAG_KAGA_S_S_OUTPUTS, TAG_KAGA_Y_A_INPUTS, TAG_KAGA_Y_A_OUTPUTS, TAG_MANUAL_AXIS,
+    TAG_MANUAL_SETTINGS, TAG_NX_INPUT_W0, TAG_NX_OUTPUT_W0, TAG_PAR_SELECTIONS, TAG_PAR_SETTINGS,
+    TAG_ROTASYON_INPUTS, TAG_ROTASYON_OUTPUTS, TAG_SELECTIONS, TAG_SETTINGS, TAG_TOPLAM_BORU_BOYU,
 };
 
 /// Интервал быстрого цикла опроса.
@@ -214,6 +214,9 @@ pub struct SharedState {
     pub snapshot: PlcSnapshot,
     /// Активный экран.
     pub screen: PollScreen,
+    /// RTT быстрого цикла опроса (один замер на успешный тик; TASK13 —
+    /// индикатор связи в UI).
+    pub rtt: RttStats,
 }
 
 impl SharedState {
@@ -222,6 +225,7 @@ impl SharedState {
             status: PlcStatus::Disconnected,
             snapshot: PlcSnapshot::new(),
             screen: PollScreen::Idle,
+            rtt: RttStats::default(),
         }
     }
 }
@@ -248,6 +252,11 @@ fn update_snapshot(state: &RwLock<SharedState>, f: impl FnOnce(&mut PlcSnapshot)
     let mut guard = write_state(state);
     f(&mut guard.snapshot);
     guard.snapshot.updated = SystemTime::now();
+}
+
+/// Замер RTT успешного быстрого цикла (TASK13 — индикатор связи в UI).
+fn observe_rtt(state: &RwLock<SharedState>, elapsed: Duration) {
+    write_state(state).rtt.observe(elapsed);
 }
 
 /// Фоновый поллер ПЛК.
@@ -315,6 +324,12 @@ impl PlcPoller {
     #[must_use]
     pub fn snapshot(&self) -> PlcSnapshot {
         read_state(&self.state).snapshot.clone()
+    }
+
+    /// RTT быстрого цикла опроса (мин/средн/макс; TASK13 — индикатор связи).
+    #[must_use]
+    pub fn rtt(&self) -> RttStats {
+        read_state(&self.state).rtt
     }
 
     /// Активный экран.
@@ -409,19 +424,24 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
         // 3. Чтение тика.
         let mut tick_error: Option<CipError> = None;
         if let Some(c) = client.as_mut() {
+            let started = Instant::now();
             if let Err(e) = fast_poll(c, &state, &config, screen) {
                 tick_error = Some(e);
-            } else if let Some(work) = pending.take() {
-                let work_set = match work {
-                    PendingWork::All => WorkSet::ALL,
-                    PendingWork::BukumData => WorkSet {
-                        bukum: true,
-                        ..WorkSet::default()
-                    },
-                    PendingWork::Screen(s) => screen_work(s),
-                };
-                if let Err(e) = run_work(c, &state, &config, work_set, &mut probed_metadata) {
-                    tick_error = Some(e);
+            } else {
+                // RTT быстрого цикла (без тяжёлых блоков экрана).
+                observe_rtt(&state, started.elapsed());
+                if let Some(work) = pending.take() {
+                    let work_set = match work {
+                        PendingWork::All => WorkSet::ALL,
+                        PendingWork::BukumData => WorkSet {
+                            bukum: true,
+                            ..WorkSet::default()
+                        },
+                        PendingWork::Screen(s) => screen_work(s),
+                    };
+                    if let Err(e) = run_work(c, &state, &config, work_set, &mut probed_metadata) {
+                        tick_error = Some(e);
+                    }
                 }
             }
         }

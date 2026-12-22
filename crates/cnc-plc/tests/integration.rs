@@ -521,6 +521,39 @@ fn run_check_retry_after_metadata_when_required() {
 // --- TASK11: динамический сценарий MockPlc ---
 
 #[test]
+fn mockplc_write_counter_zero_for_reads_and_counts_writes() {
+    // TASK13 (read-only проверка): чтения не увеличивают счётчик записей;
+    // попытки записи `0x4D`/`0x53` учитываются (ответ по-прежнему 0x08).
+    let mock = MockPlc::start().expect("mock start");
+    let mut client = client_for(&mock);
+
+    for tag in ["AktifAdim", "Selections"] {
+        let request = build_read_tag_request(&encode_symbolic_segment(tag), 1);
+        client.send_rr_data(&request).expect("read request");
+    }
+    let bytes = read_bytes_chunked(&mut client, "AxisStatus", 800, DEFAULT_CHUNK_SIZE)
+        .expect("chunked read");
+    assert_eq!(bytes.len(), 800);
+    assert_eq!(
+        mock.write_requests(),
+        0,
+        "чтения не должны учитываться как записи"
+    );
+
+    for service in [0x4Du8, 0x53] {
+        let raw = client
+            .send_rr_data(&[service, 0x00, 0x00, 0x00])
+            .expect("send write");
+        let reply = parse_cip_reply(&raw);
+        assert!(
+            matches!(reply, Err(CipError::Status { .. })),
+            "write must fail"
+        );
+    }
+    assert_eq!(mock.write_requests(), 2, "обе попытки записи учтены");
+}
+
+#[test]
 fn dynamic_mockplc_poller_snapshots_diverge() {
     let mock = MockPlc::start_with_options(
         "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
@@ -557,6 +590,8 @@ fn dynamic_mockplc_poller_snapshots_diverge() {
     );
     let first = poller.snapshot();
     let first_step = first.aktif_adim.expect("aktif_adim present");
+    // RTT-статистика быстрого цикла собирается (TASK13 — индикатор связи).
+    assert!(poller.rtt().count > 0, "rtt stats not collected");
 
     // Через несколько опросов расписание должно сдвинуться (шаг AktifAdim
     // меняется каждые 5 запросов, быстрый цикл — ~4 запроса за тик).

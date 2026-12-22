@@ -41,7 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -509,12 +509,15 @@ fn cip_read_reply(data_type: u16, data: &[u8]) -> Vec<u8> {
 /// (используется только при `options.require_metadata`).
 /// `request_counter` — счётчик обработанных запросов имитатора (общий для
 /// всех соединений); учитывается только при `options.dynamic`.
+/// `write_counter` — счётчик полученных сервисов записи (`0x4D`/`0x53`)
+/// (TASK13): читается [`MockPlc::write_requests`] для проверки read-only.
 fn handle_cip_request(
     cip: &[u8],
     db: &MockDb,
     options: &MockOptions,
     probed: &mut HashSet<String>,
     request_counter: &AtomicU32,
+    write_counter: &AtomicU64,
 ) -> Vec<u8> {
     if cip.is_empty() {
         return cip_status_reply(0x00, ST_PATH_DESTINATION_UNKNOWN);
@@ -534,7 +537,9 @@ fn handle_cip_request(
             cip_status_reply(SVC_READ_FRAGMENTED, ST_SERVICE_NOT_SUPPORTED)
         }
         SVC_WRITE_TAG | SVC_WRITE_TAG_FRAGMENTED => {
-            // Строго READ-ONLY: запись не поддерживается (и не реализована).
+            // Строго READ-ONLY: запись не поддерживается (и не реализована);
+            // факт попытки учитывается счётчиком (TASK13).
+            write_counter.fetch_add(1, Ordering::SeqCst);
             cip_status_reply(cip[0], ST_SERVICE_NOT_SUPPORTED)
         }
         other => cip_status_reply(other, ST_SERVICE_NOT_SUPPORTED),
@@ -771,6 +776,7 @@ fn serve_connection(
     session_counter: &AtomicU32,
     shutdown: &AtomicBool,
     request_counter: &AtomicU32,
+    write_counter: &AtomicU64,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     // Теги, для которых в этом соединении прочитан 0x4B (require_metadata).
@@ -834,7 +840,14 @@ fn serve_connection(
                         probed.insert(String::from_utf8_lossy(&cip[8..8 + name_len]).into_owned());
                     }
                 }
-                let cip_reply = handle_cip_request(cip, db, options, &mut probed, request_counter);
+                let cip_reply = handle_cip_request(
+                    cip,
+                    db,
+                    options,
+                    &mut probed,
+                    request_counter,
+                    write_counter,
+                );
                 let frame = send_rr_frame(session, ctx, &cip_reply);
                 if stream.write_all(&frame).is_err() {
                     return;
@@ -861,6 +874,9 @@ pub struct MockPlc {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// Счётчик полученных сервисов записи `0x4D`/`0x53` (TASK13): проверка
+    /// read-only режима (поллер их не посылает — счётчик обязан остаться 0).
+    write_count: Arc<AtomicU64>,
 }
 
 impl MockPlc {
@@ -889,8 +905,11 @@ impl MockPlc {
         // Счётчик обработанных запросов (динамический сценарий): общий для
         // всех соединений имитатора.
         let request_counter = AtomicU32::new(0);
+        // Счётчик сервисов записи (TASK13): read-only проверка.
+        let write_count = Arc::new(AtomicU64::new(0));
 
         let shutdown_bg = Arc::clone(&shutdown);
+        let write_bg = Arc::clone(&write_count);
         let handle = thread::Builder::new()
             .name("mock-plc".to_owned())
             .spawn(move || {
@@ -901,6 +920,7 @@ impl MockPlc {
                             let options = Arc::clone(&options);
                             let counter = Arc::clone(&session_counter);
                             let flag = Arc::clone(&shutdown_bg);
+                            let writes = Arc::clone(&write_bg);
                             // Соединение обрабатываем в текущем потоке: тесты
                             // работают с одним-двумя клиентами последовательно.
                             serve_connection(
@@ -910,6 +930,7 @@ impl MockPlc {
                                 &counter,
                                 &flag,
                                 &request_counter,
+                                &writes,
                             );
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -930,6 +951,7 @@ impl MockPlc {
             addr: local_addr,
             shutdown,
             handle: Some(handle),
+            write_count,
         })
     }
 
@@ -937,6 +959,13 @@ impl MockPlc {
     #[must_use]
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Число полученных сервисов записи (`0x4D`/`0x53`) за всё время работы
+    /// (TASK13): в read-only режиме поллер записей не делает — счётчик = 0.
+    #[must_use]
+    pub fn write_requests(&self) -> u64 {
+        self.write_count.load(Ordering::Relaxed)
     }
 
     /// Остановить имитатор (закрыть listener и дождаться потока).
@@ -1187,9 +1216,12 @@ mod tests {
         let request = build_read_tag_request(&encode_symbolic_segment(TAG_AKTIF_ADIM), 1);
         let run = || {
             let counter = AtomicU32::new(0);
+            let writes = AtomicU64::new(0);
             let mut probed = HashSet::new();
             (0..20)
-                .map(|_| handle_cip_request(&request, &db, &options, &mut probed, &counter))
+                .map(|_| {
+                    handle_cip_request(&request, &db, &options, &mut probed, &counter, &writes)
+                })
                 .collect::<Vec<_>>()
         };
         let first = run();
@@ -1201,5 +1233,46 @@ mod tests {
         let step = |reply: &[u8]| i16::from_le_bytes([reply[6], reply[7]]);
         assert_eq!(step(&first[0]), 0);
         assert_eq!(step(&first[19]), 3);
+    }
+
+    #[test]
+    fn write_service_counter_counts_only_writes() {
+        // TASK13: счётчик записей (`0x4D`/`0x53`) — инкремент только на
+        // сервис записи; чтения его не трогают.
+        let options = MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let request_counter = AtomicU32::new(0);
+        let write_counter = AtomicU64::new(0);
+        let mut probed = HashSet::new();
+
+        // Чтение: счётчик записей не растёт.
+        let read_req = build_read_tag_request(&encode_symbolic_segment(TAG_AKTIF_ADIM), 1);
+        handle_cip_request(
+            &read_req,
+            &db,
+            &options,
+            &mut probed,
+            &request_counter,
+            &write_counter,
+        );
+        assert_eq!(write_counter.load(Ordering::Relaxed), 0);
+
+        // Запись 0x4D/0x53: ответ 0x08 (service not supported), счётчик +1.
+        for service in [SVC_WRITE_TAG, SVC_WRITE_TAG_FRAGMENTED] {
+            let reply = handle_cip_request(
+                &[service, 0x00, 0x00, 0x00],
+                &db,
+                &options,
+                &mut probed,
+                &request_counter,
+                &write_counter,
+            );
+            assert_eq!(reply[0], service.wrapping_add(0x80));
+            assert_eq!(reply[1], ST_SERVICE_NOT_SUPPORTED);
+        }
+        assert_eq!(write_counter.load(Ordering::Relaxed), 2);
     }
 }
