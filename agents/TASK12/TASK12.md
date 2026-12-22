@@ -192,8 +192,8 @@ Log + Итог; коммит «TASK12: egui-скелет экрана Otomatik (
 `cargo fmt --all -- --check` (OK).
 
 **Коммит** (мастер, push НЕ выполнялся):
-- «TASK12: egui-скелет экрана Otomatik (cnc-hmi)» — код + протокол
-  (`crates/cnc-hmi/` + `Cargo.lock` + `agents/TASK12/`);
+- `895b07e` — TASK12: egui-скелет экрана Otomatik (cnc-hmi)
+  (`crates/cnc-hmi/` + `Cargo.lock` + этот протокол);
 - следующий коммит — TASK12: протокол — хэш коммита (по образцу
   TASK2/TASK3/TASK8/TASK9.9/TASK10).
 
