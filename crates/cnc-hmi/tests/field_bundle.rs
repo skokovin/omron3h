@@ -81,7 +81,7 @@ fn field_bundle_builds_archive_with_exe_readme_checklist_and_log() {
     let zip = out.join("cnc-hmi-field.zip");
     assert!(zip.is_file(), "архив не создан: {}", zip.display());
 
-    // Содержимое: exe + assets + README + чек-лист + пустой журнал.
+    // Содержимое: exe + assets + README + чек-лист + CAPTURE.bat + пустой журнал.
     let listing = zip_listing(&zip);
     for expected in [
         "cnc-hmi-field/cnc-hmi.exe",
@@ -89,6 +89,7 @@ fn field_bundle_builds_archive_with_exe_readme_checklist_and_log() {
         "cnc-hmi-field/assets/flag_tr_button19.bmp",
         "cnc-hmi-field/README.md",
         "cnc-hmi-field/FIELD_TEST_CHECKLIST.md",
+        "cnc-hmi-field/CAPTURE.bat",
         "cnc-hmi-field/field_log.txt",
     ] {
         assert!(

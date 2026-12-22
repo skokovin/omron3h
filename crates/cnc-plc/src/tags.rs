@@ -87,12 +87,15 @@ pub const TAG_PAR_SELECTIONS: &str = "ParSelections";
 /// Имя тега `ManualAxis` (`BOOL[32]`, 4 B).
 pub const TAG_MANUAL_AXIS: &str = "ManualAxis";
 
-// --- Скаляры (14, без gun/ay/yil/bugun) ---
+// --- Скаляры (15, без gun/ay/yil/bugun) ---
 
 /// Имя тега `AktifAdim` (INT).
 pub const TAG_AKTIF_ADIM: &str = "AktifAdim";
 /// Имя тега `Adim_Bukum` (BOOL).
 pub const TAG_ADIM_BUKUM: &str = "Adim_Bukum";
+/// Имя тега `StartEN_psw` (BOOL) — разрешение пуска станка. VB пишет `1`
+/// при загрузке формы (`FormMain.vb:36`); NN-метаданные 0x8E (PCAP TASK7).
+pub const TAG_START_EN_PSW: &str = "StartEN_psw";
 /// Имя тега `ToplamBoruBoyu` (LREAL).
 pub const TAG_TOPLAM_BORU_BOYU: &str = "ToplamBoruBoyu";
 /// Имя тега `CarpmaDurum` (LREAL).

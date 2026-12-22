@@ -85,7 +85,7 @@ use crate::tags::{
     TAG_KAGA_S_S_INPUTS, TAG_KAGA_S_S_OUTPUTS, TAG_KAGA_Y_A_INPUTS, TAG_KAGA_Y_A_OUTPUTS,
     TAG_MANUAL_AXIS, TAG_MANUAL_SETTINGS, TAG_NX_INPUT_W0, TAG_NX_OUTPUT_W0, TAG_PAR_SELECTIONS,
     TAG_PAR_SETTINGS, TAG_ROTASYON_INPUTS, TAG_ROTASYON_OUTPUTS, TAG_SELECTIONS, TAG_SETTINGS,
-    TAG_TOPLAM_BORU_BOYU,
+    TAG_START_EN_PSW, TAG_TOPLAM_BORU_BOYU,
 };
 
 // --- Коды сервисов/статусов (только чтение; записи нет) ---
@@ -386,6 +386,8 @@ fn build_db(manual_dims: (usize, usize)) -> MockDb {
     // где probe не давал значений — детерминированные заглушки.
     scalars.insert(TAG_AKTIF_ADIM.to_owned(), Scalar::Int(0));
     scalars.insert(TAG_ADIM_BUKUM.to_owned(), Scalar::Bool(false));
+    // Разрешение пуска (VB FormMain.vb:36 пишет 1 при старте HMI).
+    scalars.insert(TAG_START_EN_PSW.to_owned(), Scalar::Bool(false));
     scalars.insert(
         TAG_TOPLAM_BORU_BOYU.to_owned(),
         Scalar::Lreal(3889.9541993333332),
@@ -1495,7 +1497,7 @@ mod tests {
             1.125
         );
 
-        assert_eq!(db.scalars.len(), 17); // 14 скаляров + 3 BOOL[32]
+        assert_eq!(db.scalars.len(), 18); // 15 скаляров + 3 BOOL[32]
         assert!(matches!(
             db.scalars[TAG_SELECTIONS],
             Scalar::Bool32(0x0080_02AE)

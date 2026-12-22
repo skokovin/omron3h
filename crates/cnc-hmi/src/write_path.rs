@@ -37,7 +37,7 @@ use cnc_plc::cip::{
 };
 use cnc_plc::eip::EipClient;
 use cnc_plc::poller::PlcConfig;
-use cnc_plc::tags::{PlcStatus, TAG_ADIM_BUKUM, TAG_AXIS_STATUS, TAG_SELECTIONS};
+use cnc_plc::tags::{PlcStatus, TAG_ADIM_BUKUM, TAG_AXIS_STATUS, TAG_SELECTIONS, TAG_START_EN_PSW};
 
 use crate::otomatik_screen::BottomButtonKind;
 
@@ -403,6 +403,59 @@ pub fn execute_button_write(
         }
     }
     Ok(started.elapsed())
+}
+
+/// Записывает `StartEN_psw=1` при старте (полевой режим `--field-write`).
+///
+/// Тег разрешения пуска ([`cnc_plc::tags::TAG_START_EN_PSW`], BOOL): аналог
+/// старого VB HMI (`FormMain.vb:36` — `WriteVariable("StartEN_psw", 1)` при
+/// загрузке формы). Без него лестница ПЛК не разрешает физический Start
+/// станка. Это системный флаг, а не действие оператора — пишется БЕЗ
+/// модального подтверждения, но ВСЕГДА логируется в полевой журнал
+/// (`WRITE | StartEN_psw | 1 | OK | rtt=...`). IO — отдельное CIP-соединение
+/// (поллер остаётся READ-ONLY), как у [`execute_button_write`].
+///
+/// Возвращает RTT записи; [`WriteError::ReadbackMismatch`] — если read-back
+/// не подтвердил `1`. Ошибки соединения — [`WriteError::Connect`].
+pub fn write_start_en_psw(
+    config: &PlcConfig,
+    log: Option<&FieldLog>,
+) -> Result<Duration, WriteError> {
+    let started = Instant::now();
+    let mut client = EipClient::with_timeouts(
+        (config.ip.as_str(), config.port),
+        config.connect_timeout,
+        config.io_timeout,
+    )
+    .map_err(|e| WriteError::Connect(e.to_string()))?;
+    client
+        .register_session()
+        .map_err(|e| WriteError::Connect(e.to_string()))?;
+
+    write_tag(&mut client, TAG_START_EN_PSW, &[], WriteValue::Bool(true))
+        .map_err(|e| WriteError::Plc(e.to_string()))?;
+
+    // Read-back: флаг должен читаться как 1.
+    let reply = read_tag_scalar(&mut client, TAG_START_EN_PSW)
+        .map_err(|e| WriteError::Plc(e.to_string()))?;
+    let got = decode_scalar_bool(&reply.data).map_err(|e| WriteError::Plc(e.to_string()))?;
+    let rtt = started.elapsed();
+    if let Some(log) = log {
+        log.log(
+            FieldOp::Write,
+            TAG_START_EN_PSW,
+            "1",
+            if got { "OK" } else { "READBACK_MISMATCH" },
+            Some(rtt),
+        );
+    }
+    if !got {
+        return Err(WriteError::ReadbackMismatch {
+            expected: "1".to_owned(),
+            got: u8::from(got).to_string(),
+        });
+    }
+    Ok(rtt)
 }
 
 // ---------------------------------------------------------------------------
@@ -937,5 +990,61 @@ mod tests {
             meta.len()
         );
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Интеграционный тест (TASK18): запись `StartEN_psw=1` в живой MockPlc
+    /// (in-process TCP loopback) через тот же write-path, что и в поле
+    /// (отдельное CIP-соединение), + read-back + строка полевого журнала.
+    #[test]
+    fn start_en_psw_write_and_readback_on_mock() {
+        use cnc_plc::mock_plc::{MockOptions, MockPlc};
+        let mut mock = MockPlc::start_with_options(
+            "127.0.0.1:0",
+            MockOptions {
+                accept_writes: true,
+                ..MockOptions::default()
+            },
+        )
+        .expect("запуск MockPlc");
+        let config = PlcConfig {
+            ip: "127.0.0.1".to_owned(),
+            port: mock.addr().port(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            ..PlcConfig::default()
+        };
+
+        // Полевой журнал во временный файл: проверим запись строки.
+        let dir = std::env::temp_dir().join(format!("cnc_hmi_starten_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let log = FieldLog::new(dir.join("field_log.txt"));
+
+        // Основная операция: запись + встроенный read-back (внутри функции).
+        let rtt = write_start_en_psw(&config, Some(&log)).expect("запись StartEN_psw=1");
+        assert!(rtt.as_secs() < 10, "запись должна быть быстрой: {rtt:?}");
+
+        // В журнале — строка WRITE | StartEN_psw | 1 | OK.
+        let journal = fs::read_to_string(log.path()).expect("чтение журнала");
+        assert!(
+            journal.contains("WRITE | StartEN_psw | 1 | OK"),
+            "в журнале нет строки записи: {journal}"
+        );
+
+        // Независимая проверка: свежее соединение читает тег — должен быть 1.
+        let mut client = EipClient::with_timeouts(
+            (config.ip.as_str(), config.port),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("второе соединение");
+        client.register_session().expect("сессия");
+        let reply = read_tag_scalar(&mut client, TAG_START_EN_PSW).expect("чтение тега");
+        assert!(
+            decode_scalar_bool(&reply.data).expect("декод BOOL"),
+            "после записи тег должен читаться как 1"
+        );
+
+        mock.shutdown();
+        fs::remove_dir_all(&dir).ok();
     }
 }

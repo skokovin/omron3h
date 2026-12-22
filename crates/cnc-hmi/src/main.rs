@@ -132,7 +132,9 @@ fn usage() {
     println!("  --addr <addr>    реальный ПЛК (ip:port)");
     println!("  --field-write    РАЗРЕШИТЬ записи в ПЛК (write-path);");
     println!("                   дефолт — READ-ONLY (мониторинг; каждая запись");
-    println!("                   с этим флагом — только через подтверждение)");
+    println!("                   с этим флагом — только через подтверждение);");
+    println!("                   при старте автоматически пишется StartEN_psw=1");
+    println!("                   (разрешение пуска, как в старом VB HMI)");
     println!("  --field-log [<path>]");
     println!("                   полевой журнал (TASK15): все операции связи/");
     println!("                   записи/read-back; без пути — field_log.txt рядом");
@@ -542,6 +544,22 @@ fn main() -> anyhow::Result<()> {
         println!(
             "[App] режим READ-ONLY (дефолт): записи в ПЛК запрещены; --field-write включает write-path"
         );
+    }
+
+    // StartEN_psw=1 при старте (TASK18): аналог старого VB HMI
+    // (FormMain.vb — `WriteVariable("StartEN_psw", 1)` при загрузке формы).
+    // Без этого флага лестница ПЛК не разрешает физический Start станка.
+    // Пишется ТОЛЬКО в полевом режиме (--field-write); read-only не трогает.
+    // Ошибка записи — предупреждение в stdout, приложение не падает.
+    if cli.field_write {
+        match cnc_hmi::write_path::write_start_en_psw(&write_config, field_log.as_ref()) {
+            Ok(rtt) => {
+                println!("[App] StartEN_psw=1 записан ({rtt:.1?}) — разрешение пуска установлено")
+            }
+            Err(err) => println!(
+                "[App] ВНИМАНИЕ: не удалось записать StartEN_psw=1: {err} — физический Start может быть недоступен"
+            ),
+        }
     }
 
     // Экран Reçete (TASK17): каталог рецептов (`--recipe-dir`; дефолт —

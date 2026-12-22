@@ -3,6 +3,10 @@
 #
 # Содержимое архива (папка cnc-hmi-field/):
 #   - cnc-hmi.exe + assets/  — если бинарь найден (кросс-сборка build_win.sh);
+#     assets/ включает assets/recipe (рецепты — если папка есть в крейте);
+#   - CAPTURE.bat            — сетевой каптур pktmon (TASK18; как
+#                             omron_test/CAPTURE_VB.bat: запуск от админа,
+#                             nx102_capture.etl -> nx102_capture.pcapng);
 #   - BUILD_ON_SITE.md       — вместо exe, если кросс-сборка недоступна
 #     (fallback: инструкция сборки на месте);
 #   - README.md              — docs/FIELD_README.md (флаги, режимы, журнал);
@@ -82,7 +86,16 @@ fi
 # --- Документация + пустой полевой журнал -----------------------------------
 cp "$REPO/docs/FIELD_README.md" "$STAGE/cnc-hmi-field/README.md"
 cp "$REPO/docs/FIELD_TEST_CHECKLIST.md" "$STAGE/cnc-hmi-field/"
+cp "$REPO/scripts/CAPTURE.bat" "$STAGE/cnc-hmi-field/CAPTURE.bat"
 : > "$STAGE/cnc-hmi-field/field_log.txt"
+
+# --- Рецепты (TASK18): если папка recipes есть в крейте — кладём в бандл,
+# чтобы полевой тестировавший мог сразу выбрать рецепт (default_recipe_dir
+# находит assets/recipe рядом с exe).
+if [[ -d "$REPO/crates/cnc-hmi/assets/recipe" ]]; then
+    cp -r "$REPO/crates/cnc-hmi/assets/recipe" "$STAGE/cnc-hmi-field/assets/recipe"
+    echo "== в архиве: recipes из assets/recipe =="
+fi
 
 # --- Архив ------------------------------------------------------------------
 mkdir -p "$OUT"
