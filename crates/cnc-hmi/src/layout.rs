@@ -428,9 +428,10 @@ mod tests {
     fn model_label_constants() {
         assert_eq!(MODEL_LABEL_TEXT, "217-CNC32R3-5x");
         assert_eq!(MODEL_LABEL_POS, (411.0, 109.0));
-        // Шильдик должен попадать в клиентскую область.
+        // Шильдик должен попадать в клиентскую область (review P2: по высоте
+        // сверялся SIZE.0 вместо SIZE.1).
         assert!(MODEL_LABEL_POS.0 + MODEL_LABEL_SIZE.0 <= WINDOW_WIDTH);
-        assert!(MODEL_LABEL_POS.1 + MODEL_LABEL_SIZE.0 <= WINDOW_HEIGHT);
+        assert!(MODEL_LABEL_POS.1 + MODEL_LABEL_SIZE.1 <= WINDOW_HEIGHT);
     }
 
     #[test]

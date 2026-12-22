@@ -60,7 +60,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use cnc_hmi::form_main::{FormMainAssets, FormMainState, draw_form_main, load_form_main_assets};
 use cnc_hmi::layout;
 use cnc_hmi::otomatik_screen::{OtomatikScreenAction, ScreenSource, draw_otomatik_screen};
-use cnc_hmi::pipe_preview::{PipeScene, RecipePreviewData, pipe_preview_system};
+use cnc_hmi::pipe_preview::{PipeScene, PreviewRegion, RecipePreviewData, pipe_preview_system};
 use cnc_hmi::recete_screen::{ReceteAction, ReceteUi, draw_recete_screen};
 use cnc_hmi::recipe_list::{RecipeStatus, scan_recipe_dir};
 use cnc_hmi::recipe_load::SelectionsMode;
@@ -438,7 +438,7 @@ fn build_screen_source(
 fn app_ui_system(
     mut contexts: EguiContexts,
     window: Single<&Window>,
-    assets: Res<FormMainAssets>,
+    mut assets: ResMut<FormMainAssets>,
     mut screen: ResMut<Screen>,
     source: Res<ScreenSource>,
     mut state: ResMut<FormMainState>,
@@ -471,9 +471,17 @@ fn app_ui_system(
         let scale = (window.physical_width() as f32 / 1024.0).max(0.01);
         ctx.set_pixels_per_point(scale);
     }
+    // Review P1/P2: область экрана с 3D-превью — `pipe_preview_system`
+    // ограничивает камеру прямоугольником активной панели; на FormMain
+    // превью не показывается.
+    commands.insert_resource(match *screen {
+        Screen::FormMain => PreviewRegion::Hidden,
+        Screen::Otomatik => PreviewRegion::Otomatik,
+        Screen::Recete => PreviewRegion::Recete,
+    });
     match *screen {
         Screen::FormMain => {
-            if let Some(spec) = draw_form_main(&mut contexts, &assets, &mut exit_events) {
+            if let Some(spec) = draw_form_main(&mut contexts, &mut assets, &mut exit_events) {
                 state.last_clicked = Some(spec.id);
                 match layout::button_action(spec.tag) {
                     Some(layout::MainButtonAction::OpenOtomatik) => {

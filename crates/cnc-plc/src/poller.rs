@@ -132,14 +132,6 @@ pub enum PlcCommand {
     Shutdown,
 }
 
-/// Отложенная работа чтения.
-#[derive(Debug, Clone, Copy)]
-enum PendingWork {
-    All,
-    BukumData,
-    Screen(PollScreen),
-}
-
 /// Набор тяжёлых блоков, которые нужно прочитать.
 #[derive(Debug, Clone, Copy, Default)]
 struct WorkSet {
@@ -166,6 +158,33 @@ impl WorkSet {
         toplam_carpma: true,
         io_scalars: true,
     };
+
+    /// Побитовое слияние наборов (review P1: команды одного тика не
+    /// затирают друг друга, а объединяются).
+    fn merge(&mut self, rhs: Self) {
+        self.bukum |= rhs.bukum;
+        self.settings |= rhs.settings;
+        self.selections |= rhs.selections;
+        self.par_settings |= rhs.par_settings;
+        self.par_selections |= rhs.par_selections;
+        self.manual_settings |= rhs.manual_settings;
+        self.manual_axis |= rhs.manual_axis;
+        self.toplam_carpma |= rhs.toplam_carpma;
+        self.io_scalars |= rhs.io_scalars;
+    }
+
+    /// Набор пуст (нечего читать).
+    const fn is_empty(self) -> bool {
+        !(self.bukum
+            || self.settings
+            || self.selections
+            || self.par_settings
+            || self.par_selections
+            || self.manual_settings
+            || self.manual_axis
+            || self.toplam_carpma
+            || self.io_scalars)
+    }
 }
 
 /// Таблица экранов: какие блоки читать при переходе на экран.
@@ -387,7 +406,7 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
     let mut client: Option<EipClient> = None;
     let mut backoff_idx = 0usize;
     let mut screen = PollScreen::Idle;
-    let mut pending: Option<PendingWork> = None;
+    let mut pending = WorkSet::default();
     // Теги, для которых метаданные уже прочитаны в текущем соединении
     // (имеет смысл только при `use_metadata_probe`).
     let mut probed_metadata: HashSet<String> = HashSet::new();
@@ -399,10 +418,15 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
                 Ok(PlcCommand::SetScreen(s)) => {
                     screen = s;
                     set_screen(&state, s);
-                    pending = Some(PendingWork::Screen(s));
+                    // review P1: побитовое слияние — если в тот же тик
+                    // пришёл RefreshAll, его блоки не теряются.
+                    pending.merge(screen_work(s));
                 }
-                Ok(PlcCommand::RefreshAll) => pending = Some(PendingWork::All),
-                Ok(PlcCommand::RefreshBukumData) => pending = Some(PendingWork::BukumData),
+                Ok(PlcCommand::RefreshAll) => pending.merge(WorkSet::ALL),
+                Ok(PlcCommand::RefreshBukumData) => pending.merge(WorkSet {
+                    bukum: true,
+                    ..WorkSet::default()
+                }),
                 Ok(PlcCommand::Shutdown) => {
                     if let Some(mut c) = client.take() {
                         let _ = c.unregister_session();
@@ -424,7 +448,7 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
                     backoff_idx = 0;
                     set_status(&state, PlcStatus::Connected { identity, session });
                     // После (пере)подключения — полное обновление снимка.
-                    pending = Some(PendingWork::All);
+                    pending.merge(WorkSet::ALL);
                 }
                 Err(e) => {
                     set_status(&state, PlcStatus::Error(e.to_string()));
@@ -439,20 +463,13 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
         let mut tick_error: Option<CipError> = None;
         if let Some(c) = client.as_mut() {
             let started = Instant::now();
-            if let Err(e) = fast_poll(c, &state, &config, screen) {
+            if let Err(e) = fast_poll(c, &state, &config, screen, &mut probed_metadata) {
                 tick_error = Some(e);
             } else {
                 // RTT быстрого цикла (без тяжёлых блоков экрана).
                 observe_rtt(&state, started.elapsed());
-                if let Some(work) = pending.take() {
-                    let work_set = match work {
-                        PendingWork::All => WorkSet::ALL,
-                        PendingWork::BukumData => WorkSet {
-                            bukum: true,
-                            ..WorkSet::default()
-                        },
-                        PendingWork::Screen(s) => screen_work(s),
-                    };
+                if !pending.is_empty() {
+                    let work_set = std::mem::take(&mut pending);
                     if let Err(e) = run_work(c, &state, &config, work_set, &mut probed_metadata) {
                         tick_error = Some(e);
                     }
@@ -475,20 +492,16 @@ fn poll_loop(config: PlcConfig, state: Arc<RwLock<SharedState>>, cmd_rx: Receive
 }
 
 /// Быстрый цикл: `AxisStatus` каждый тик; на `Auto`/`Idle` — `AktifAdim`,
-/// `Adim_Bukum`.
+/// `Adim_Bukum`. `probed` — общий кэш прочитанных метаданных (review P1:
+/// без него при `use_metadata_probe` запрос 0x4B уходил каждый тик).
 fn fast_poll(
     client: &mut EipClient,
     state: &RwLock<SharedState>,
     config: &PlcConfig,
     screen: PollScreen,
+    probed: &mut HashSet<String>,
 ) -> Result<(), CipError> {
-    let values = read_chunked(
-        client,
-        config,
-        &mut HashSet::new(),
-        TAG_AXIS_STATUS,
-        AXIS_STATUS_BYTES,
-    )?;
+    let values = read_chunked(client, config, probed, TAG_AXIS_STATUS, AXIS_STATUS_BYTES)?;
     update_snapshot(state, |s| s.axis_status = Some(values));
 
     if matches!(screen, PollScreen::Auto | PollScreen::Idle) {

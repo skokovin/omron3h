@@ -14,9 +14,9 @@
 //!   (Case 1/2/3 идентичны, FormReçete.vb:612-619). Здесь — `settings[9][mould_no]/2`
 //!   при `mould_no ∈ 1..=4` (целое), иначе `settings[9][1]/2`;
 //! - **импорт**: kalıp не хардкодится в 3 (legacy Button12 `[1]←3`); берётся 7-я
-//!   колонка 7-колоночных строк, иначе `default_mould_no`; 5-я колонка 5-колоночных
-//!   строк (delme/özel) — kalıp, а НЕ угол (legacy `importcsv` кладал её в список
-//!   углов); исходный файл никогда не удаляется (legacy `DeleteFile ... Permanently`).
+//!   колонка 7-колоночных строк, 5-я колонка 5-колоночных строк (delme/özel —
+//!   kalıp, а НЕ угол; legacy `importcsv` клал её в список углов), иначе
+//!   `default_mould_no`; исходный файл никогда не удаляется (legacy `DeleteFile ... Permanently`).
 //!
 //! `xyz.csv` — сторонний формат (5-колоночные координаты стороннего ПО Cansa, без
 //! SON-строки и без завершающего CRLF): импорт отказывает с [`ModelError::NotYbcFormat`].
@@ -40,7 +40,8 @@ pub struct YbcStep {
     /// вычисленное значение); `None` для 2-колоночных SON и 5-колоночных
     /// delme/özel (col 4 — kalıp, а не угол).
     pub bend_angle: Option<f64>,
-    /// № kalıp: 7-я колонка 7-колоночных строк; иначе `default_mould_no` импорта.
+    /// № kalıp: 7-я колонка 7-колоночных строк, 5-я колонка 5-колоночных
+    /// (delme/özel); для 2-колоночных SON — `default_mould_no` импорта.
     pub mould_no: u8,
     /// Строка `Son` (2 колонки).
     pub is_son: bool,
@@ -137,8 +138,9 @@ fn bend_radius(mould_no: f64, settings: &[[f64; 20]; 20]) -> f64 {
 /// 2-колоночные строки `SON`, 5-колоночные (delme/özel: col 4 — kalıp, НЕ угол)
 /// и 7-колоночные (полный шаг).
 ///
-/// kalıp: 7-я колонка 7-колоночных строк; для остальных строк —
-/// `default_mould_no` (legacy-хардкод `kalıp = 3` не переносится).
+/// kalıp: 7-я колонка 7-колоночных строк, 5-я колонка 5-колоночных
+/// (delme/özel); для 2-колоночных SON — `default_mould_no` (legacy-хардкод
+/// `kalıp = 3` не переносится).
 ///
 /// Файловая система не затрагивается: исходный файл никогда не удаляется
 /// (legacy `importcsv` удалял `ybc.csv` навсегда — баг не переносится).
@@ -170,15 +172,22 @@ pub fn import_ybc_csv(
         let (spread, rotation, bend_angle, mould_no, is_son) = match numbers.len() {
             2 => (0.0, 0.0, None, default_mould_no, true),
             5 => {
-                // Delme/özel: col 4 — kalıp (не угол!); kolıp-строки без 7-й
-                // колонки получают default_mould_no (см. шапку модуля).
-                (numbers[2], numbers[3], None, default_mould_no, false)
+                // Delme/özel: 5-я колонка — kalıp (НЕ угол; шапка модуля и
+                // экспорт `row[1]`); legacy importcsv ошибочно клал её в
+                // список углов (review P1: kalıp не теряется).
+                (
+                    numbers[2],
+                    numbers[3],
+                    None,
+                    to_mould_no(numbers[4], line_no, 5)?,
+                    false,
+                )
             }
             _ => (
                 numbers[2],
                 numbers[3],
                 Some(numbers[4]),
-                to_mould_no(numbers[6], line_no)?,
+                to_mould_no(numbers[6], line_no, 7)?,
                 false,
             ),
         };
@@ -250,13 +259,13 @@ fn to_row_no(value: f64, line_no: usize) -> Result<u32, ModelError> {
     }
 }
 
-fn to_mould_no(value: f64, line_no: usize) -> Result<u8, ModelError> {
+fn to_mould_no(value: f64, line_no: usize, column: usize) -> Result<u8, ModelError> {
     if value.fract() == 0.0 && value >= 0.0 && value <= f64::from(u8::MAX) {
         Ok(value as u8)
     } else {
         Err(ModelError::InvalidYbcNumber {
             line: line_no,
-            column: 7,
+            column,
             text: value.to_string(),
         })
     }
@@ -418,7 +427,9 @@ mod tests {
         assert_eq!(step.feed, 500.0);
         assert_eq!(step.rotation, -179.0);
         assert_eq!(step.bend_angle, None); // col 4 не угол!
-        assert_eq!(step.mould_no, 3); // default (строка без 7-й колонки)
+                                           // Review P1: kalıp берётся из 5-й колонки (round-trip с экспортом,
+                                           // который пишет row[1]), а не подменяется default_mould_no.
+        assert_eq!(step.mould_no, 2);
         assert!(!step.is_son);
         assert!(program.steps[1].is_son);
     }

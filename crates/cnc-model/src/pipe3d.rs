@@ -525,6 +525,9 @@ pub fn tube_mesh(path: &[PipeSeg], radius: f64, radial_segments: usize) -> TubeM
     let Some((start_pos, mut right, mut up, mut tangent)) = initial_frame(path) else {
         return mesh;
     };
+    // Касательная НАЧАЛА пути — для нормалей стартового колпачка (иначе
+    // колпачок получал бы касательную КОНЦА обхода; review P1).
+    let start_tangent = tangent;
     let mut pos = start_pos;
     let n = radial_segments;
 
@@ -627,8 +630,9 @@ pub fn tube_mesh(path: &[PipeSeg], radius: f64, radial_segments: usize) -> TubeM
         }
     }
     positions.push(rings[0].center.to_arr());
-    fallback_normals.push(tangent.mul(-1.0).to_arr());
-    positions.push(rings.last().expect("rings non-empty").center.to_arr());
+    fallback_normals.push(start_tangent.mul(-1.0).to_arr());
+    // ring_count > 0 проверено выше — индексация без .expect() (правило 5).
+    positions.push(rings[ring_count - 1].center.to_arr());
     fallback_normals.push(tangent.to_arr());
 
     // Треугольники: боковая полоса + колпачки (обход — внешние нормали).
@@ -1128,7 +1132,9 @@ mod tests {
                     let s = V3::from_arr(*start);
                     let d = V3::from_arr(*dir);
                     let v = V3::from_arr(p).sub(s);
-                    let t = (v.dot(d) / length).clamp(0.0, *length);
+                    // dir — единичный вектор, поэтому параметр проекции
+                    // равен v·d без деления (review P2: лишнее /length).
+                    let t = v.dot(d).clamp(0.0, *length);
                     s.add(d.mul(t))
                 }
                 PipeSeg::Arc {

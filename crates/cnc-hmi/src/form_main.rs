@@ -47,6 +47,18 @@ pub struct FormMainAssets {
     pub background: Handle<Image>,
     /// Флаг Турции для кнопки Button19.
     pub flag: Handle<Image>,
+    /// Дескрипторы текстур egui (регистрируются ОДИН раз при первой
+    /// отрисовке; review P2 — не пере-регистрировать каждый кадр).
+    pub textures: Option<FormMainTextures>,
+}
+
+/// Дескрипторы текстур egui для FormMain (фон + флаг Турции).
+#[derive(Clone, Copy)]
+pub struct FormMainTextures {
+    /// Фон окна.
+    pub background: egui::TextureId,
+    /// Флаг Турции.
+    pub flag: egui::TextureId,
 }
 
 /// Состояние экрана FormMain между кадрами.
@@ -63,6 +75,7 @@ pub fn load_form_main_assets(mut commands: Commands, asset_server: Res<AssetServ
     commands.insert_resource(FormMainAssets {
         background: asset_server.load(layout::BACKGROUND_ASSET),
         flag: asset_server.load(layout::FLAG_ASSET),
+        textures: None,
     });
 }
 
@@ -172,13 +185,25 @@ fn draw_language_button(
 /// [`AppExit::Success`] (штатное закрытие окна и процесса) уже здесь.
 pub fn draw_form_main(
     contexts: &mut EguiContexts,
-    assets: &FormMainAssets,
+    assets: &mut FormMainAssets,
     exit_events: &mut MessageWriter<AppExit>,
 ) -> Option<ButtonSpec> {
-    // Дескрипторы текстур для egui (Strong — удерживают assets живыми).
-    let background_texture =
-        contexts.add_image(EguiTextureHandle::Strong(assets.background.clone()));
-    let flag_texture = contexts.add_image(EguiTextureHandle::Strong(assets.flag.clone()));
+    // Дескрипторы текстур для egui (Strong — удерживают assets живыми):
+    // регистрация ОДИН раз (review P2), дальше — кэш в ресурсе.
+    let textures = match assets.textures {
+        Some(textures) => textures,
+        None => {
+            let textures = FormMainTextures {
+                background: contexts
+                    .add_image(EguiTextureHandle::Strong(assets.background.clone())),
+                flag: contexts.add_image(EguiTextureHandle::Strong(assets.flag.clone())),
+            };
+            assets.textures = Some(textures);
+            textures
+        }
+    };
+    let background_texture = textures.background;
+    let flag_texture = textures.flag;
 
     let Ok(ctx) = contexts.ctx_mut() else {
         return None;

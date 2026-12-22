@@ -486,7 +486,12 @@ pub fn write_bool32_mask(client: &mut EipClient, name: &str, mask: u32) -> Resul
 /// подтверждено TASK1), данные идут сразу: `[data_type u16 LE, ...]`.
 /// При `general_status != 0` возвращает [`CipError::Status`] (данные не читаются).
 pub fn parse_cip_reply(raw: &[u8]) -> Result<CipReply, CipError> {
-    const MIN_HEADER: usize = 3; // service + general_status + addl_size
+    // Раскладка ответа NX102 (CIP, ODVA vol.2, unconnected; подтверждено PCAP
+    // `omron_test` и реальными ошибками `CC 00 05 00`, `CC 00 20 01 17 80`):
+    // [0]=reply_service, [1]=reserved (0x00), [2]=general_status,
+    // [3]=additional_status_size (в словах); поля path_size в ОТВЕТЕ нет —
+    // данные идут сразу за шапкой.
+    const MIN_HEADER: usize = 4;
     if raw.len() < MIN_HEADER {
         return Err(CipError::ShortBuffer {
             expected: MIN_HEADER,
@@ -494,8 +499,8 @@ pub fn parse_cip_reply(raw: &[u8]) -> Result<CipReply, CipError> {
         });
     }
     let reply_service = raw[0];
-    let general_status = raw[1];
-    let additional_size_words = usize::from(raw[2]);
+    let general_status = raw[2];
+    let additional_size_words = usize::from(raw[3]);
     let additional_end = MIN_HEADER + additional_size_words * 2;
     if raw.len() < additional_end {
         return Err(CipError::ShortBuffer {
@@ -516,29 +521,7 @@ pub fn parse_cip_reply(raw: &[u8]) -> Result<CipReply, CipError> {
         });
     }
 
-    let mut offset = additional_end;
-    // path_size + path (у NX102 в этих ответах path_size = 0, но раскладка
-    // стандартная — пропускаем, если вдруг непусто).
-    if offset >= raw.len() {
-        return Ok(CipReply {
-            reply_service,
-            general_status,
-            additional_status,
-            data_type: None,
-            data: Vec::new(),
-        });
-    }
-    let path_size = usize::from(raw[offset]) * 2;
-    offset += 1;
-    if raw.len() < offset + path_size {
-        return Err(CipError::ShortBuffer {
-            expected: offset + path_size,
-            actual: raw.len(),
-        });
-    }
-    offset += path_size;
-
-    let rest = &raw[offset..];
+    let rest = &raw[additional_end..];
     let (data_type, data) = if rest.len() >= 2 {
         let code = u16::from_le_bytes([rest[0], rest[1]]);
         (Some(CipDataType::from_code(code)), rest[2..].to_vec())
@@ -567,7 +550,7 @@ pub struct TagMetadata {
 /// Читает метаданные тега (сервис `0x4B`).
 ///
 /// Формат успешного ответа: `CB 00 00 00 6B 00 NN 00 NN 00 00 00` (12 B):
-/// стандартная шапка (service, general_status, addl_size, path_size — все нули,
+/// шапка NX102 (service, reserved, general_status, addl_size — все нули,
 /// кроме service) + 8 байт данных: маркер `6B 00`, `NN` u16 LE (встречается
 /// дважды) и два нулевых байта.
 ///
@@ -586,8 +569,9 @@ pub fn read_tag_metadata(client: &mut EipClient, name: &str) -> Result<TagMetada
             &raw[..raw.len().min(12)],
         )));
     }
-    // Шапка: service 0xCB, general_status = 0, addl_size = 0, path_size = 0.
-    if raw[0] != 0xCB || raw[1] != STATUS_SUCCESS || raw[2] != 0x00 || raw[3] != 0x00 {
+    // Шапка (раскладка NX102): service 0xCB, reserved = 0, general_status = 0,
+    // addl_size = 0.
+    if raw[0] != 0xCB || raw[1] != 0x00 || raw[2] != STATUS_SUCCESS || raw[3] != 0x00 {
         return Err(CipError::InvalidFormat(format!(
             "metadata reply for {name:?}: unexpected header {:02X?} (raw {} B)",
             &raw[..4],
@@ -1107,8 +1091,10 @@ mod tests {
         // Успех: CD 00 00 00 (4 B).
         assert!(parse_write_reply(&[0xCD, 0x00, 0x00, 0x00]).is_ok());
 
-        // Статус 0x08 (Service not supported — accept_writes=false): CD 08 00 00.
-        let err = parse_write_reply(&[0xCD, 0x08, 0x00, 0x00]).unwrap_err();
+        // Статус 0x08 (Service not supported — accept_writes=false):
+        // CD <reserved 00> 08 00 (раскладка NX102: [0]=svc, [1]=reserved,
+        // [2]=general_status, [3]=addl_size).
+        let err = parse_write_reply(&[0xCD, 0x00, 0x08, 0x00]).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1121,7 +1107,7 @@ mod tests {
         );
 
         // Статус 0x05 (путь недоступен).
-        let err = parse_write_reply(&[0xCD, 0x05, 0x00, 0x00]).unwrap_err();
+        let err = parse_write_reply(&[0xCD, 0x00, 0x05, 0x00]).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1159,7 +1145,8 @@ mod tests {
         assert_eq!(decode_lreal_slice(&reply.data).unwrap(), vec![3.5]);
 
         // Статус 0x05 (границы массива) — CipError::Status.
-        let err = parse_cip_reply(&[0xCC, 0x05, 0x00, 0x00]).unwrap_err();
+        // Раскладка NX102: [0]=svc, [1]=reserved, [2]=general_status, [3]=addl.
+        let err = parse_cip_reply(&[0xCC, 0x00, 0x05, 0x00]).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1171,8 +1158,8 @@ mod tests {
             "{err:?}"
         );
 
-        // Статус 0x08 (Service not supported, ответ на 0x52): D2 08 00 00.
-        let err = parse_cip_reply(&[0xD2, 0x08, 0x00, 0x00]).unwrap_err();
+        // Статус 0x08 (Service not supported, ответ на 0x52): D2 00 08 00.
+        let err = parse_cip_reply(&[0xD2, 0x00, 0x08, 0x00]).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1189,6 +1176,15 @@ mod tests {
             parse_cip_reply(&[0xCC, 0x00]),
             Err(CipError::ShortBuffer { .. })
         ));
+
+        // Реальный кадр ошибки NX102 (PCAP `omron_test`): status 0x20 +
+        // additional status 0x8017 — должен давать CipError::Status, а не
+        // ShortBuffer (регрессия TASK-review).
+        let err = parse_cip_reply(&[0xCC, 0x00, 0x20, 0x01, 0x17, 0x80]).unwrap_err();
+        assert!(
+            matches!(&err, CipError::Status { general_status: 0x20, additional_status } if !additional_status.is_empty()),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1453,7 +1449,8 @@ mod tests {
     #[test]
     fn read_bytes_chunked_status_error_propagates() {
         let addr = spawn_scripted_server(|ctx, _cip| {
-            let cip = vec![0xCC, 0x05, 0x00, 0x00];
+            // Новая раскладка NX102: [0]=svc, [1]=reserved, [2]=general_status.
+            let cip = vec![0xCC, 0x00, 0x05, 0x00];
             send_rr_response(ctx, &cip)
         });
         let mut client = crate::eip::EipClient::with_timeouts(

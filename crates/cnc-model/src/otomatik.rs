@@ -247,7 +247,9 @@ impl OtomatikModel {
             program_rows,
             active_row: aktif_adim.unwrap_or(0).clamp(0, (BUKUM_ROWS - 1) as i16) as usize,
             axes,
-            status_code: cell(axis, AXIS_STATUS_COLS, 9, 1) as i32,
+            // Review P2: .round() — плавающий формат ячейки не должен
+            // обрезать дробную часть при приведении к коду статуса.
+            status_code: cell(axis, AXIS_STATUS_COLS, 9, 1).round() as i32,
             counter: cell(axis, AXIS_STATUS_COLS, 9, 4),
             total_counter: cell(par, PAR_SETTINGS_COLS, 5, 10),
             cycle_time: cell(axis, AXIS_STATUS_COLS, 9, 5),

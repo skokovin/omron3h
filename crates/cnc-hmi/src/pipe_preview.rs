@@ -276,9 +276,12 @@ impl PipeCache {
 
 /// Фиксированная камера: описывающая сфера bbox меша вписывается в FOV
 /// (с запасом [`FRAME_MARGIN`]); направление [`CAMERA_DIR`] (чуть сверху-
-/// спереди). Возвращает `(eye, target)` в координатах сцены.
+/// спереди). `aspect` — отношение ширины к высоте viewport камеры (bevy
+/// берёт его из `Camera::viewport`): при узкой панели горизонтальный FOV
+/// меньше вертикального, и сфера вписывается по меньшему из них.
+/// Возвращает `(eye, target)` в координатах сцены.
 #[must_use]
-pub fn frame_camera(min: [f64; 3], max: [f64; 3]) -> (Vec3, Vec3) {
+pub fn frame_camera(min: [f64; 3], max: [f64; 3], aspect: f32) -> (Vec3, Vec3) {
     let center = Vec3::new(
         ((min[0] + max[0]) / 2.0) as f32,
         ((min[1] + max[1]) / 2.0) as f32,
@@ -291,8 +294,13 @@ pub fn frame_camera(min: [f64; 3], max: [f64; 3]) -> (Vec3, Vec3) {
     );
     let radius = half.length();
     let dir = Vec3::from_array(CAMERA_DIR).normalize();
+    // Половинный FOV по меньшей из сторон (вертикаль фиксирована, горизонт —
+    // от aspect): сфера вписывается в худший случай.
+    let half_v = CAMERA_FOV / 2.0;
+    let half_h = (half_v.tan() * aspect.max(f32::EPSILON)).atan();
+    let half_min = half_v.min(half_h);
     let dist = if radius > f32::EPSILON {
-        radius / (CAMERA_FOV / 2.0).sin() * FRAME_MARGIN
+        radius / half_min.sin() * FRAME_MARGIN
     } else {
         FRAME_DEFAULT_DIST
     };
@@ -328,6 +336,34 @@ pub fn to_bevy_mesh(tube: &TubeMesh) -> Mesh {
 // Bevy: ресурс сцены и система обновления
 // ---------------------------------------------------------------------------
 
+/// Область экрана, в которую рендерится 3D-превью (review P1): камера
+/// ограничивается прямо́ником активной панели (`Camera::viewport`), чтобы
+/// края трубы не выходили за пределы панели. Устанавливается из main.rs
+/// по активному экрану каждый кадр.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewRegion {
+    /// FormMain: превью не показывается (система безработична; фон FormMain
+    /// непрозрачный и перекрывает сцену).
+    #[default]
+    Hidden,
+    /// Экран Otomatik: [`crate::otomatik_screen::PREVIEW_PANEL`].
+    Otomatik,
+    /// Экран Reçete: [`crate::recete_screen::RECIPE_PREVIEW_PANEL`].
+    Recete,
+}
+
+impl PreviewRegion {
+    /// Прямоугольник панели превью в логических точках (1024×729).
+    #[must_use]
+    pub const fn panel(self) -> Option<crate::layout::LayoutRect> {
+        match self {
+            Self::Hidden => None,
+            Self::Otomatik => Some(crate::otomatik_screen::PREVIEW_PANEL),
+            Self::Recete => Some(crate::recete_screen::RECIPE_PREVIEW_PANEL),
+        }
+    }
+}
+
 /// Состояние 3D-сцены превью: сущность меша, материал и кэш перестроек.
 #[derive(Resource, Default)]
 pub struct PipeScene {
@@ -339,6 +375,9 @@ pub struct PipeScene {
     pub cache: PipeCache,
     /// Кэш-ключ, под который камера последний раз кадрировалась.
     pub framed_key: Option<PreviewKey>,
+    /// Регион, под который камера последний раз кадрировалась (смена региона
+    /// меняет aspect viewport → перекадрирование).
+    pub framed_region: Option<PreviewRegion>,
 }
 
 /// Данные превью рецепта (TASK17, шаг 2): пока ресурс присутствует,
@@ -377,15 +416,28 @@ fn preview_frame_data(
 /// Источник модели (TASK17): при присутствии ресурса [`RecipePreviewData`]
 /// — превью ВЫБРАННОГО рецепта (экран Reçete, вместо live-станка); иначе —
 /// live-модель из [`ScreenSource`] (экран Otomatik).
+// Параметров много по природе системы Bevy: каждый ресурс/компонент
+// объявляется отдельно и не объединяется (review P1-5 добавил viewport).
+#[allow(clippy::too_many_arguments)]
 pub fn pipe_preview_system(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     source: Res<ScreenSource>,
     recipe_preview: Option<Res<RecipePreviewData>>,
+    preview_region: Option<Res<PreviewRegion>>,
+    windows: Option<Single<&Window>>,
     mut scene: ResMut<PipeScene>,
-    mut cameras: Query<&mut Transform, With<Camera3d>>,
+    // Bevy 0.20: `viewport` — на компоненте `Camera` (его требует `Camera3d`).
+    mut cameras: Query<(&mut Camera, &mut Transform), With<Camera3d>>,
 ) {
+    // Регион экрана с превью (review P1/P2): на FormMain система
+    // безработична — фон формы непрозрачный и перекрывает сцену.
+    let region = preview_region.map_or(PreviewRegion::Otomatik, |r| *r);
+    if region == PreviewRegion::Hidden {
+        return;
+    }
+
     let (model, settings, source_kind) = match recipe_preview.as_deref() {
         Some(data) => (data.model.clone(), data.settings, PreviewSource::Recipe),
         None => {
@@ -458,17 +510,45 @@ pub fn pipe_preview_system(
         }
     }
 
-    // Камера: кадрирование при пересборке или на первом кадре с камерой.
-    if (rebuilt || scene.framed_key.is_none())
-        && let (Ok(mut transform), Some(tube)) = (cameras.single_mut(), scene.cache.mesh())
+    // Viewport камеры: строго прямоугольник активной панели (review P1) —
+    // края трубы не выходят за панель. Масштаб = pixels_per_point egui
+    // (физическая ширина / 1024); bevy пересчитывает aspect проекции из
+    // physical_size сам.
+    let aspect = if let (Some(window), Some(panel)) = (windows.as_ref(), region.panel()) {
+        let scale = (window.physical_width() as f32 / 1024.0).max(0.01);
+        let viewport = bevy::camera::Viewport {
+            physical_position: UVec2::new(
+                (panel.x * scale).round().max(0.0) as u32,
+                (panel.y * scale).round().max(0.0) as u32,
+            ),
+            physical_size: UVec2::new(
+                (panel.width * scale).round().max(1.0) as u32,
+                (panel.height * scale).round().max(1.0) as u32,
+            ),
+            depth: 0.0..1.0,
+        };
+        if let Ok((mut camera, _)) = cameras.single_mut() {
+            camera.viewport = Some(viewport);
+        }
+        panel.width / panel.height
+    } else {
+        1.0
+    };
+
+    // Камера: кадрирование при пересборке, смене региона или первом кадре
+    // с камерой.
+    if (rebuilt || scene.framed_key.is_none() || scene.framed_region != Some(region))
+        && let (Ok((_camera, mut transform)), Some(tube)) =
+            (cameras.single_mut(), scene.cache.mesh())
     {
         let (eye, target) = match tube.bounding_box() {
-            Some((min, max)) => frame_camera(min, max),
+            Some((min, max)) => frame_camera(min, max, aspect),
             None => (Vec3::new(0.0, 0.0, FRAME_DEFAULT_DIST), Vec3::ZERO),
         };
         transform.translation = eye;
         transform.look_at(target, Vec3::Y);
         scene.framed_key = Some(key);
+        scene.framed_region = Some(region);
     }
 }
 
@@ -643,7 +723,8 @@ mod tests {
     fn frame_camera_fits_bounding_sphere() {
         let min = [-100.0, -50.0, -30.0];
         let max = [300.0, 150.0, 30.0];
-        let (eye, target) = frame_camera(min, max);
+        // aspect = 1: горизонтальный FOV = вертикальному — старая формула.
+        let (eye, target) = frame_camera(min, max, 1.0);
         let center = Vec3::new(100.0, 50.0, 0.0);
         assert!((target - center).length() < 1e-4);
         let radius = Vec3::new(200.0, 100.0, 30.0).length();
@@ -667,6 +748,31 @@ mod tests {
         }
         // Направление камеры — чуть сверху и спереди (+Y, +Z).
         assert!(eye.y > target.y && eye.z > target.z);
+    }
+
+    #[test]
+    fn frame_camera_narrow_aspect_pulls_back() {
+        // Review P1: панель превью уже окна (aspect < 1) — горизонтальный FOV
+        // меньше, и камера должна отодвинуться, чтобы сфера влезла по худшей
+        // стороне.
+        let min = [-100.0, -50.0, -30.0];
+        let max = [300.0, 150.0, 30.0];
+        let radius = Vec3::new(200.0, 100.0, 30.0).length();
+        let wide = (frame_camera(min, max, 1.4).0 - frame_camera(min, max, 1.4).1).length();
+        let narrow = (frame_camera(min, max, 0.86).0 - frame_camera(min, max, 0.86).1).length();
+        assert!(
+            narrow > wide,
+            "узкий aspect должен отодвигать камеру: narrow = {narrow}, wide = {wide}"
+        );
+        // Сфера вписывается именно в горизонтальный FOV узкой панели:
+        // dist >= radius / sin(half_h) (без запаса на margin).
+        let half_v = CAMERA_FOV / 2.0;
+        let half_h = (half_v.tan() * 0.86).atan();
+        let expected = radius / half_h.sin();
+        assert!(
+            narrow >= expected,
+            "dist = {narrow} должен быть >= {expected} (вписывание по худшей стороне)"
+        );
     }
 
     #[test]

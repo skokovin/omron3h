@@ -313,7 +313,8 @@ impl PlcSnapshot {
         }
     }
 
-    /// Есть ли хоть один прочитанный блок.
+    /// Есть ли хоть один прочитанный блок (review P2: раньше проверялись
+    /// только 6 полей — scalar-теги и IO-слова игнорировались).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.axis_status.is_none()
@@ -321,7 +322,23 @@ impl PlcSnapshot {
             && self.settings.is_none()
             && self.bukum_data.is_none()
             && self.manual_settings.is_none()
+            && self.selections.is_none()
+            && self.par_selections.is_none()
+            && self.manual_axis.is_none()
             && self.aktif_adim.is_none()
+            && self.adim_bukum.is_none()
+            && self.toplam_boru_boyu.is_none()
+            && self.carpma_durum.is_none()
+            && self.nx_input_w0.is_none()
+            && self.nx_output_w0.is_none()
+            && self.araba_inputs.is_none()
+            && self.rotasyon_inputs.is_none()
+            && self.kafa_s_s_inputs.is_none()
+            && self.kafa_y_a_inputs.is_none()
+            && self.araba_outputs.is_none()
+            && self.rotasyon_outputs.is_none()
+            && self.kafa_s_s_outputs.is_none()
+            && self.kafa_y_a_outputs.is_none()
     }
 }
 

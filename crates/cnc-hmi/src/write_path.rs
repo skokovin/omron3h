@@ -355,14 +355,28 @@ pub fn execute_button_write(
         .register_session()
         .map_err(|e| WriteError::Connect(e.to_string()))?;
 
+    // Review P1: сессия снимается с ПЛК при ЛЮБОМ исходе (иначе NX102
+    // держит handle до своего таймаута; повторные записи — утечка сессий).
+    let result = run_button_write(&mut client, write, started);
+    let _ = client.unregister_session();
+    result
+}
+
+/// Тело записи: `0x4D` + read-back по типу цели. Вынесено из
+/// [`execute_button_write`], чтобы сессия снималась на всех путях выхода.
+fn run_button_write(
+    client: &mut EipClient,
+    write: &ButtonWrite,
+    started: Instant,
+) -> Result<Duration, WriteError> {
     let indices = write.indices();
-    write_tag(&mut client, write.tag(), &indices, write.value())
+    write_tag(client, write.tag(), &indices, write.value())
         .map_err(|e| WriteError::Plc(e.to_string()))?;
 
     // Read-back и сверка (по типу цели).
     match *write {
         ButtonWrite::AdimBukum(expected) => {
-            let reply = read_tag_scalar(&mut client, TAG_ADIM_BUKUM)
+            let reply = read_tag_scalar(client, TAG_ADIM_BUKUM)
                 .map_err(|e| WriteError::Plc(e.to_string()))?;
             let got =
                 decode_scalar_bool(&reply.data).map_err(|e| WriteError::Plc(e.to_string()))?;
@@ -374,7 +388,7 @@ pub fn execute_button_write(
             }
         }
         ButtonWrite::Selection(bit, expected) => {
-            let reply = read_tag_scalar(&mut client, TAG_SELECTIONS)
+            let reply = read_tag_scalar(client, TAG_SELECTIONS)
                 .map_err(|e| WriteError::Plc(e.to_string()))?;
             let mask =
                 decode_bool32_mask(&reply.data).map_err(|e| WriteError::Plc(e.to_string()))?;
@@ -389,7 +403,7 @@ pub fn execute_button_write(
             }
         }
         ButtonWrite::ResetCounter => {
-            let reply = read_tag_element(&mut client, TAG_AXIS_STATUS, &[RESET_ROW, RESET_COL])
+            let reply = read_tag_element(client, TAG_AXIS_STATUS, &[RESET_ROW, RESET_COL])
                 .map_err(|e| WriteError::Plc(e.to_string()))?;
             let values =
                 decode_lreal_slice(&reply.data).map_err(|e| WriteError::Plc(e.to_string()))?;
@@ -432,12 +446,24 @@ pub fn write_start_en_psw(
         .register_session()
         .map_err(|e| WriteError::Connect(e.to_string()))?;
 
-    write_tag(&mut client, TAG_START_EN_PSW, &[], WriteValue::Bool(true))
+    // Review P1: сессия снимается с ПЛК при ЛЮБОМ исходе.
+    let result = run_start_en_psw(&mut client, log, started);
+    let _ = client.unregister_session();
+    result
+}
+
+/// Тело записи `StartEN_psw` (write + read-back + журнал).
+fn run_start_en_psw(
+    client: &mut EipClient,
+    log: Option<&FieldLog>,
+    started: Instant,
+) -> Result<Duration, WriteError> {
+    write_tag(client, TAG_START_EN_PSW, &[], WriteValue::Bool(true))
         .map_err(|e| WriteError::Plc(e.to_string()))?;
 
     // Read-back: флаг должен читаться как 1.
-    let reply = read_tag_scalar(&mut client, TAG_START_EN_PSW)
-        .map_err(|e| WriteError::Plc(e.to_string()))?;
+    let reply =
+        read_tag_scalar(client, TAG_START_EN_PSW).map_err(|e| WriteError::Plc(e.to_string()))?;
     let got = decode_scalar_bool(&reply.data).map_err(|e| WriteError::Plc(e.to_string()))?;
     let rtt = started.elapsed();
     if let Some(log) = log {
@@ -669,6 +695,36 @@ pub struct WriteUi {
     pub last_status_key: Option<String>,
     /// Откат UI-состояния после неудачной записи (до подтверждения ПЛК).
     pub rollback: Option<WriteSnapshot>,
+    /// Запись в фоновом потоке (review P1): UI не блокируется на TCP-
+    /// таймаутах; результат опрашивается [`WriteUi::poll_write`] каждый кадр.
+    inflight: Option<InflightWrite>,
+    /// Видимый баннер ошибки записи/read-back (review P1): текст + момент
+    /// появления; показывается [`WriteUi::error_banner_text`] до [`ERROR_BANNER_TTL`].
+    error_banner: Option<(String, Instant)>,
+}
+
+/// TTL видимого баннера ошибки записи (review P1).
+pub const ERROR_BANNER_TTL: Duration = Duration::from_secs(8);
+
+/// Исход записи в фоновом потоке (review P1): поток шлёт его в UI по каналу.
+#[derive(Debug)]
+pub struct WriteOutcome {
+    /// Тег цели записи (для журнала).
+    pub tag: String,
+    /// Человекочитаемое описание цели (для журнала/баннера).
+    pub describe: String,
+    /// Результат записи + read-back.
+    pub result: Result<Duration, WriteError>,
+    /// Снимок состояния кнопок ДО записи (для отката при ошибке).
+    pub rollback: Option<WriteSnapshot>,
+}
+
+/// Запись, выполняемая фоновым потоком. `rx` под `Mutex` — Bevy-ресурс
+/// требует `Sync`, а `mpsc::Receiver` таковым не является.
+struct InflightWrite {
+    write: ButtonWrite,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<Result<Duration, WriteError>>>,
+    rollback: Option<WriteSnapshot>,
 }
 
 impl WriteUi {
@@ -683,6 +739,8 @@ impl WriteUi {
             write_enabled: false,
             last_status_key: None,
             rollback: None,
+            inflight: None,
+            error_banner: None,
         }
     }
 
@@ -723,6 +781,100 @@ impl WriteUi {
         };
         log.log(op, "PLC", &value, result, None);
         println!("[WriteUi] связь: {value}");
+    }
+
+    /// Отправить запись в фоновый поток (review P1: UI не блокируется на
+    /// TCP-таймаутах). `rollback` — снимок состояния кнопок ДО записи (для
+    /// отката при ошибке). Если запись уже выполняется — игнорируется
+    /// (вызывающий код обязан проверить [`WriteUi::inflight`] и отказать).
+    pub fn submit_write(&mut self, write: ButtonWrite, rollback: Option<WriteSnapshot>) {
+        if self.inflight.is_some() {
+            return;
+        }
+        let config = self.config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("plc-write".to_owned())
+            .spawn(move || {
+                let _ = tx.send(execute_button_write(&config, &write));
+            });
+        match spawned {
+            Ok(_) => {
+                self.inflight = Some(InflightWrite {
+                    write,
+                    rx: std::sync::Mutex::new(rx),
+                    rollback,
+                });
+                println!(
+                    "[WriteUi] Запись «{}» — отправлена в фоновый поток",
+                    write.describe()
+                );
+            }
+            Err(e) => {
+                // Поток не запустился — ошибка сразу в видимый баннер.
+                let text = format!("Не удалось начать запись: {e}");
+                println!("[WriteUi] {text}");
+                self.error_banner = Some((text, Instant::now()));
+            }
+        }
+    }
+
+    /// Идёт ли запись (индикатор «Запись…» и предохранитель от повторной).
+    #[must_use]
+    pub fn inflight(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    /// Опрос результата фоновой записи (вызывать каждый кадр). `None` —
+    /// результата ещё нет. При ошибке поднимается видимый баннер
+    /// ([`WriteUi::error_banner_text`]); при успехе баннер сбрасывается.
+    pub fn poll_write(&mut self) -> Option<WriteOutcome> {
+        let result = {
+            let inflight = self.inflight.as_ref()?;
+            // Poison-стойкость: держим лок только на try_recv.
+            let rx = inflight.rx.lock().unwrap_or_else(|e| e.into_inner());
+            match rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Поток умер без результата (panic) — считаем ошибкой.
+                    Err(WriteError::Connect("поток записи завершился".to_owned()))
+                }
+            }
+        };
+        let inflight = self.inflight.take()?;
+        match &result {
+            Ok(rtt) => {
+                self.error_banner = None;
+                println!(
+                    "[WriteUi] Запись «{}» завершена ({:.1} ms)",
+                    inflight.write.describe(),
+                    rtt.as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => {
+                let text = format!("Ошибка записи {}: {e}", inflight.write.describe());
+                println!("[WriteUi] {text}");
+                self.error_banner = Some((text, Instant::now()));
+            }
+        }
+        Some(WriteOutcome {
+            tag: inflight.write.tag().to_owned(),
+            describe: inflight.write.describe(),
+            result,
+            rollback: inflight.rollback,
+        })
+    }
+
+    /// Текст видимого баннера ошибки (пока не истёк [`ERROR_BANNER_TTL`]).
+    #[must_use]
+    pub fn error_banner_text(&self) -> Option<&str> {
+        let (text, since) = self.error_banner.as_ref()?;
+        if since.elapsed() > ERROR_BANNER_TTL {
+            None
+        } else {
+            Some(text.as_str())
+        }
     }
 }
 
@@ -1046,5 +1198,85 @@ mod tests {
 
         mock.shutdown();
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Опрос [`WriteUi::poll_write`] до результата (или паника по таймауту).
+    fn poll_until_done(
+        wui: &mut WriteUi,
+        timeout: Duration,
+    ) -> (String, Result<Duration, WriteError>) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(outcome) = wui.poll_write() {
+                return (outcome.tag, outcome.result);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "фоновая запись не завершилась вовремя"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Интеграционный тест (review P1): фоновый write-path —
+    /// `submit_write` отдаёт запись потоку (UI не блокируется на TCP-
+    /// таймаутах), `poll_write` забирает результат; при успехе баннера
+    /// нет, при ошибке — видимый баннер. Против многопоточного MockPlc
+    /// (`accept_writes`) на loopback.
+    #[test]
+    fn background_write_submit_poll_success_and_error_banner() {
+        use cnc_plc::mock_plc::{MockOptions, MockPlc};
+        let mut mock = MockPlc::start_with_options(
+            "127.0.0.1:0",
+            MockOptions {
+                accept_writes: true,
+                ..MockOptions::default()
+            },
+        )
+        .expect("запуск MockPlc");
+        let config = PlcConfig {
+            ip: "127.0.0.1".to_owned(),
+            port: mock.addr().port(),
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            ..PlcConfig::default()
+        };
+        let mut wui = WriteUi::with_write_enabled(config, None, true);
+
+        // Успех: Adim_Bukum = 1 (кнопка «Adım»).
+        wui.submit_write(ButtonWrite::AdimBukum(true), None);
+        assert!(wui.inflight());
+        // Повторная отправка во время inflight игнорируется (предохранитель).
+        wui.submit_write(ButtonWrite::AdimBukum(false), None);
+
+        let (tag, result) = poll_until_done(&mut wui, Duration::from_secs(10));
+        assert!(!wui.inflight());
+        assert_eq!(tag, TAG_ADIM_BUKUM);
+        assert!(result.is_ok(), "результат записи: {result:?}");
+        // При успехе баннер ошибки отсутствует.
+        assert!(wui.error_banner_text().is_none());
+        // Mock учёл ровно одну услугу записи (read-back — чтение, не запись).
+        assert_eq!(mock.write_requests(), 1);
+
+        // Ошибка: запись в мёртвый порт — ошибка соединения + видимый
+        // баннер (review P1: ошибки не только println!/журнал).
+        let dead = PlcConfig {
+            ip: "127.0.0.1".to_owned(),
+            port: 1, // зарезервированный порт — слушателя нет
+            connect_timeout: Duration::from_millis(500),
+            io_timeout: Duration::from_millis(500),
+            ..PlcConfig::default()
+        };
+        let mut wui2 = WriteUi::with_write_enabled(dead, None, true);
+        wui2.submit_write(ButtonWrite::ResetCounter, None);
+        let (_, result) = poll_until_done(&mut wui2, Duration::from_secs(10));
+        assert!(
+            matches!(result, Err(WriteError::Connect(_))),
+            "ожидалась ошибка соединения: {result:?}"
+        );
+        let banner = wui2.error_banner_text().expect("баннер ошибки");
+        assert!(banner.contains("Ошибка записи"), "{banner}");
+
+        mock.shutdown();
     }
 }

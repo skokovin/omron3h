@@ -252,14 +252,31 @@ fn format_value(value: f64, record: usize, context: &str) -> Result<String, Mode
         });
     }
     let text = value.to_string();
-    if text.len() > RECORD_SIZE {
-        return Err(ModelError::FieldTooWide {
-            context: context.to_string(),
-            value: text,
-            max_len: RECORD_SIZE,
-        });
+    if text.len() <= RECORD_SIZE {
+        return Ok(text);
     }
-    Ok(text)
+    // Review P2: хвосты двоичной арифметики (12.300000000000001) не должны
+    // ронять сохранение из UI — пробуем ужать точность, принимая округление
+    // ТОЛЬКО если оно не искажает значение (погрешность ~1e-9). Иначе
+    // (например, 123456.7 → «123457») — честная FieldTooWide: тихая порча
+    // данных запрещена.
+    for digits in 0..=5 {
+        let candidate = format!("{:.*}", digits, value);
+        if candidate.len() > RECORD_SIZE {
+            continue;
+        }
+        let faithful = candidate
+            .parse::<f64>()
+            .is_ok_and(|back| (back - value).abs() <= value.abs() * 1e-9 + 1e-9);
+        if faithful {
+            return Ok(candidate);
+        }
+    }
+    Err(ModelError::FieldTooWide {
+        context: context.to_string(),
+        value: text,
+        max_len: RECORD_SIZE,
+    })
 }
 
 /// Запись рекорда: текст + добивка NUL до 6 байт.
@@ -537,6 +554,33 @@ mod tests {
             encode_binary_recipe(&nan_recipe).unwrap_err(),
             ModelError::InvalidNumber { .. }
         ));
+    }
+
+    #[test]
+    fn format_value_trims_binary_noise_tails() {
+        // Review P2: хвосты двоичной арифметики не должны ронять сохранение
+        // из UI — округляются, если не искажают значение.
+        // 12.3 + 1e-15 воспроизводит хвост «12.300000000000002» (литерал с
+        // такой точностью запрещает clippy::excessive_precision); округление
+        // до «12.3» точно (погрешность ~2e-15).
+        let noisy = 12.3f64 + 1e-15;
+        assert_eq!(format_value(noisy, 0, "test").unwrap(), "12.3");
+        // 0.1 + 0.2 = 0.30000000000000004 → "0.3".
+        assert_eq!(format_value(0.1 + 0.2, 0, "test").unwrap(), "0.3");
+        // Отрицательный хвост: -12345.0000000001 → "-12345".
+        assert_eq!(
+            format_value(-12345.0000000001, 0, "test").unwrap(),
+            "-12345"
+        );
+        // Настоящее искажение запрещено: 123456.7 → FieldTooWide
+        // («123457» изменило бы значение на 0.3).
+        assert!(matches!(
+            format_value(123456.7, 0, "test").unwrap_err(),
+            ModelError::FieldTooWide { .. }
+        ));
+        // Короткие значения не трогаем.
+        assert_eq!(format_value(-123.4, 0, "test").unwrap(), "-123.4");
+        assert_eq!(format_value(42.0, 0, "test").unwrap(), "42");
     }
 
     #[test]

@@ -44,8 +44,8 @@ use cnc_plc::tags::{PlcSnapshot, PlcStatus, RttStats};
 
 use crate::layout::LayoutRect;
 use crate::write_path::{
-    FieldOp, WriteUi, button_write_for, capture_snapshot, execute_button_write, restore_snapshot,
-    write_allowed, write_gate,
+    FieldOp, WriteUi, button_write_for, capture_snapshot, restore_snapshot, write_allowed,
+    write_gate,
 };
 
 // ---------------------------------------------------------------------------
@@ -90,6 +90,15 @@ pub const BTN_GREEN: egui::Color32 = egui::Color32::from_rgb(74, 139, 60);
 pub const BTN_DARK: egui::Color32 = egui::Color32::from_rgb(40, 40, 40);
 /// Красный (Reset, ошибки).
 pub const DANGER_RED: egui::Color32 = egui::Color32::from_rgb(224, 82, 82);
+
+/// Фон баннера ошибки записи (review P1).
+pub const WRITE_ERROR_BG: egui::Color32 = egui::Color32::from_rgb(122, 26, 26);
+/// Фон баннера «Запись…» (review P1).
+pub const WRITE_BUSY_BG: egui::Color32 = egui::Color32::from_rgb(96, 76, 12);
+/// Y-координата баннера состояния записи (под строкой статуса).
+pub const WRITE_BANNER_Y: f32 = STATUS_BAR.bottom() + 2.0;
+/// Высота баннера состояния записи.
+pub const WRITE_BANNER_H: f32 = 20.0;
 /// Фон полоски скорости.
 pub const BAR_BG: egui::Color32 = egui::Color32::from_rgb(50, 50, 50);
 /// Заполнение полоски скорости.
@@ -182,6 +191,23 @@ pub fn background_rects() -> [LayoutRect; 4] {
 // ---------------------------------------------------------------------------
 // Таблица программы
 // ---------------------------------------------------------------------------
+
+/// Цвет индикатора статуса станка по коду [`status_text`] (review P2:
+/// раньше точка была всегда зелёной). Аварии/аварийный стоп/нет воздуха/
+/// короткие-длинные заготовки — красный; процессы (референс/частичная
+/// операция) — золотой; штат (Manuel/Otomatik Stop/Start) — зелёный.
+#[must_use]
+pub fn status_indicator_color(code: i32) -> egui::Color32 {
+    match code {
+        // 3 Arıza, 6 Son Boy Kısa, 7 Boru Boyu Makineden Uzun,
+        // 8 Acil Stop Basılı, 9 Hava Yok.
+        3 | 6 | 7 | 8 | 9 => DANGER_RED,
+        // 4 Referans Yapıyor, 5 Yarım İşlem, 11 Referans Yap.
+        4 | 5 | 11 => TEXT_GOLD,
+        // 0 Manuel, 1 Otomatik Stop, 2 Otomatik Start, 10 Zamanlı Otomatik Start.
+        _ => STATUS_GREEN,
+    }
+}
 
 /// Высота строки таблицы.
 pub const PROGRAM_ROW_HEIGHT: f32 = 24.0;
@@ -671,6 +697,56 @@ pub fn draw_otomatik_screen(
 ) -> Option<OtomatikScreenAction> {
     let mut model = source.model();
 
+    // Результат фоновой записи (review P1): опрос каждый кадр. При ошибке —
+    // журнал + откат; видимый баннер поднимает сам `WriteUi`.
+    if let Some(wui) = write_ui.as_mut()
+        && let Some(outcome) = wui.poll_write()
+    {
+        match outcome.result {
+            Ok(rtt) => {
+                if let Some(log) = &wui.log {
+                    log.log(
+                        FieldOp::Write,
+                        &outcome.tag,
+                        &outcome.describe,
+                        "OK",
+                        Some(rtt),
+                    );
+                    log.log(FieldOp::Read, &outcome.tag, "read-back", "OK", Some(rtt));
+                }
+                println!(
+                    "[Otomatik] Записано {} — read-back OK ({:.1} ms)",
+                    outcome.describe,
+                    rtt.as_secs_f64() * 1000.0
+                );
+            }
+            Err(err) => {
+                // Откат UI-состояния + запись в полевой журнал.
+                wui.rollback = outcome.rollback;
+                if let Some(log) = &wui.log {
+                    log.log(
+                        FieldOp::Write,
+                        &outcome.tag,
+                        &outcome.describe,
+                        &format!("ERROR: {err}"),
+                        None,
+                    );
+                    log.log(
+                        FieldOp::Rollback,
+                        &outcome.tag,
+                        &outcome.describe,
+                        "RESTORED",
+                        None,
+                    );
+                }
+                println!(
+                    "[Otomatik] ОШИБКА записи {}: {err} — откат выполнен",
+                    outcome.describe
+                );
+            }
+        }
+    }
+
     // Откат (TASK15): после неудачной записи UI-состояние восстанавливается
     // к снимку ДО записи (на один кадр; следующий кадр — истина из ПЛК
     // через поллер).
@@ -711,7 +787,7 @@ pub fn draw_otomatik_screen(
     ui.painter().add(egui::epaint::CircleShape::filled(
         egui::pos2(330.0, 18.0),
         5.0,
-        STATUS_GREEN,
+        status_indicator_color(model.status_code),
     ));
     draw_text(
         ui,
@@ -768,6 +844,39 @@ pub fn draw_otomatik_screen(
             color,
             &label,
         );
+    }
+
+    // Review P1: видимое уведомление состояния записи — «Запись…» пока
+    // фоновый поток выполняет запись в ПЛК и красный баннер при ошибке
+    // (раньше ошибка была видна только в консоли и полевом журнале).
+    if let Some(wui) = write_ui.as_ref() {
+        let banner_rect = egui::Rect::from_min_size(
+            egui::pos2(0.0, WRITE_BANNER_Y),
+            egui::vec2(SCREEN_WIDTH, WRITE_BANNER_H),
+        );
+        if let Some(text) = wui.error_banner_text() {
+            ui.painter().rect_filled(banner_rect, 0.0, WRITE_ERROR_BG);
+            draw_text(
+                ui,
+                SCREEN_WIDTH / 2.0,
+                WRITE_BANNER_Y + 3.5,
+                egui::Align2::CENTER_TOP,
+                12.0,
+                egui::Color32::WHITE,
+                text,
+            );
+        } else if wui.inflight() {
+            ui.painter().rect_filled(banner_rect, 0.0, WRITE_BUSY_BG);
+            draw_text(
+                ui,
+                SCREEN_WIDTH / 2.0,
+                WRITE_BANNER_Y + 3.5,
+                egui::Align2::CENTER_TOP,
+                12.0,
+                TEXT_GOLD,
+                "Запись в ПЛК…",
+            );
+        }
     }
 
     // Кнопка возврата на FormMain (аналог MenuExit).
@@ -1163,54 +1272,30 @@ pub fn draw_otomatik_screen(
         });
     }
 
-    // --- Исполнение подтверждённой записи (TASK15) --------------------------
+    // --- Исполнение подтверждённой записи (TASK15; review P1 — фоновый
+    // поток: UI не блокируется на TCP-таймаутах записи в ПЛК) --------------
     if let Some(write) = confirmed
         && let Some(wui) = write_ui.as_mut()
     {
-        // Снимок кнопок ДО записи — для отката при ошибке.
-        let snap = capture_snapshot(&model.buttons);
-        match execute_button_write(&wui.config, &write) {
-            Ok(rtt) => {
-                if let Some(log) = &wui.log {
-                    log.log(
-                        FieldOp::Write,
-                        write.tag(),
-                        &write.describe(),
-                        "OK",
-                        Some(rtt),
-                    );
-                    log.log(FieldOp::Read, write.tag(), "read-back", "OK", Some(rtt));
-                }
-                println!(
-                    "[Otomatik] Записано {} — read-back OK ({:.1} ms)",
-                    write.describe(),
-                    rtt.as_secs_f64() * 1000.0
+        if wui.inflight() {
+            // Предыдущая запись ещё выполняется — отказ (предохранитель).
+            if let Some(log) = &wui.log {
+                log.log(
+                    FieldOp::Reject,
+                    write.tag(),
+                    &write.describe(),
+                    "BUSY",
+                    None,
                 );
             }
-            Err(err) => {
-                // Откат UI-состояния + запись в полевой журнал.
-                wui.rollback = Some(snap);
-                if let Some(log) = &wui.log {
-                    log.log(
-                        FieldOp::Write,
-                        write.tag(),
-                        &write.describe(),
-                        &format!("ERROR: {err}"),
-                        None,
-                    );
-                    log.log(
-                        FieldOp::Rollback,
-                        write.tag(),
-                        &write.describe(),
-                        "RESTORED",
-                        None,
-                    );
-                }
-                println!(
-                    "[Otomatik] ОШИБКА записи {}: {err} — откат выполнен",
-                    write.describe()
-                );
-            }
+            println!(
+                "[Otomatik] Запись «{}» отклонена: предыдущая запись ещё выполняется",
+                write.describe()
+            );
+        } else {
+            // Снимок кнопок ДО записи — для отката при ошибке.
+            let snap = capture_snapshot(&model.buttons);
+            wui.submit_write(write, Some(snap));
         }
     }
 
@@ -1561,6 +1646,29 @@ mod tests {
         let (color, label) = link_indicator(&PlcStatus::Error("boom".to_owned()), None);
         assert_eq!(color, DANGER_RED);
         assert_eq!(label, "Error: boom");
+    }
+
+    #[test]
+    fn status_indicator_color_by_code() {
+        // Review P2: цвет индикатора зависит от status_code, а не всегда
+        // зелёный.
+        // Штат — зелёный.
+        assert_eq!(status_indicator_color(0), STATUS_GREEN); // Manuel
+        assert_eq!(status_indicator_color(1), STATUS_GREEN); // Otomatik Stop
+        assert_eq!(status_indicator_color(2), STATUS_GREEN); // Otomatik Start
+        assert_eq!(status_indicator_color(10), STATUS_GREEN); // Zamanlı Otomatik
+        // Процессы — золотой.
+        assert_eq!(status_indicator_color(4), TEXT_GOLD); // Referans Yapıyor
+        assert_eq!(status_indicator_color(5), TEXT_GOLD); // Yarım İşlem
+        assert_eq!(status_indicator_color(11), TEXT_GOLD); // Referans Yap
+        // Аварии — красный.
+        assert_eq!(status_indicator_color(3), DANGER_RED); // Arıza
+        assert_eq!(status_indicator_color(6), DANGER_RED); // Son Boy Kısa
+        assert_eq!(status_indicator_color(7), DANGER_RED); // Boru Uzun
+        assert_eq!(status_indicator_color(8), DANGER_RED); // Acil Stop
+        assert_eq!(status_indicator_color(9), DANGER_RED); // Hava Yok
+        // Неизвестный код — зелёный (штатное поведение по умолчанию).
+        assert_eq!(status_indicator_color(99), STATUS_GREEN);
     }
 
     #[test]

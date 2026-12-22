@@ -751,6 +751,25 @@ fn write_rejected_without_accept_writes() {
 }
 
 #[test]
+fn two_simultaneous_connections_served() {
+    // Review P0: поллер и write_path держат РАЗНЫЕ соединения одновременно —
+    // MockPlc обязан обслужить второе, не дожидаясь закрытия первого
+    // (поток на соединение; при последовательном accept-цикле второе
+    // соединение голодало бы по таймауту до закрытия первого).
+    let mut mock = MockPlc::start().expect("mock start");
+    // Первое соединение (аналог поллера): сессия зарегистрирована, жив.
+    let mut first = client_for(&mock);
+    // Второе (аналог write_path) должно быть обслужено, пока первое живо.
+    let mut second = client_for(&mock);
+    let reply = read_tag_scalar(&mut second, "Adim_Bukum").expect("чтение на втором соединении");
+    let _ = decode_scalar_bool(&reply.data).expect("декод BOOL");
+    // Первое соединение тоже продолжает работать (сессия не сломана).
+    let reply = read_tag_scalar(&mut first, "AktifAdim").expect("чтение на первом соединении");
+    assert!(!reply.data.is_empty(), "пустой ответ на первом соединении");
+    mock.shutdown();
+}
+
+#[test]
 fn poller_read_only_session_sends_no_write_requests() {
     // Read-only режим (дефолт): поллер за N кадров опроса не отправляет
     // ни одной записи — счётчик MockPlc обязан остаться 0.

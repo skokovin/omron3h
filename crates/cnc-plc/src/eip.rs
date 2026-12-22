@@ -284,7 +284,7 @@ pub fn extract_send_rr_payload(data: &[u8]) -> Result<&[u8], EipError> {
 /// Идентификация устройства (ответ ListIdentity, CPF-элемент `0x000C`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityInfo {
-    /// Идентификатор производителя (Omron = `0x0019`).
+    /// Идентификатор производителя (Omron = `0x002F`, PCAP `omron_test`).
     pub vendor_id: u16,
     /// Тип устройства.
     pub device_type: u16,
@@ -811,9 +811,9 @@ mod tests {
             0x00, 0x02, 0x38, 0x91, 0x7F, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ]);
-        body.extend_from_slice(&0x0019u16.to_le_bytes()); // vendor_id (Omron)
+        body.extend_from_slice(&0x002Fu16.to_le_bytes()); // vendor_id (Omron, PCAP)
         body.extend_from_slice(&0x000Cu16.to_le_bytes()); // device_type
-        body.extend_from_slice(&0x03E8u16.to_le_bytes()); // product_code
+        body.extend_from_slice(&0x0BBBu16.to_le_bytes()); // product_code (NX102, PCAP)
         body.push(2); // revision_major = 2
         body.push(9); // revision_minor = 9
         body.extend_from_slice(&0x0000u16.to_le_bytes()); // status
@@ -827,9 +827,9 @@ mod tests {
         assert_eq!(
             info,
             IdentityInfo {
-                vendor_id: 0x0019,
+                vendor_id: 0x002F,
                 device_type: 0x000C,
-                product_code: 0x03E8,
+                product_code: 0x0BBB,
                 revision_major: 2,
                 revision_minor: 9,
                 serial_number: 0x0012_3456,

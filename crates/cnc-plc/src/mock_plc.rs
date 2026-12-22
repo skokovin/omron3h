@@ -247,9 +247,9 @@ fn list_identity_body() -> [u8; 50] {
     b[13] = 0x00;
     b[14] = 0x00;
     b[15] = 0x01;
-    b[24..26].copy_from_slice(&0x0019u16.to_le_bytes()); // vendor_id (Omron)
+    b[24..26].copy_from_slice(&0x002Fu16.to_le_bytes()); // vendor_id (Omron, PCAP)
     b[26..28].copy_from_slice(&0x000Cu16.to_le_bytes()); // device_type
-    b[28..30].copy_from_slice(&0x03E8u16.to_le_bytes()); // product_code
+    b[28..30].copy_from_slice(&0x0BBBu16.to_le_bytes()); // product_code (NX102, PCAP)
     b[30] = 2; // revision_major
     b[31] = 9; // revision_minor
     b[32..34].copy_from_slice(&0u16.to_le_bytes()); // status
@@ -592,25 +592,29 @@ fn parse_cip_path(path: &[u8]) -> Result<CipPath, u8> {
     Ok(out)
 }
 
-/// Собирает ответ CIP с общим статусом ошибки: `[svc|0x80, status, 0, 0]`.
+/// Собирает ответ CIP с общим статусом ошибки. Раскладка NX102 (CIP,
+/// ODVA vol.2): `[svc|0x80, reserved(0x00), general_status, addl_size(0)]`.
 fn cip_status_reply(service: u8, status: u8) -> Vec<u8> {
-    vec![service.wrapping_add(0x80), status, 0x00, 0x00]
+    vec![service.wrapping_add(0x80), 0x00, status, 0x00]
 }
 
-/// Собирает успешный ответ чтения: `[0xCC, 0x00, 0x00, 0x00, data_type, data...]`.
+/// Собирает успешный ответ чтения (раскладка NX102: svc, reserved, status, addl):
+/// `[0xCC, 0x00, ST_OK, 0x00, data_type, data...]`.
 fn cip_read_reply(data_type: u16, data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0xCC, ST_OK, 0x00, 0x00];
+    let mut out = vec![0xCC, 0x00, ST_OK, 0x00];
     out.extend_from_slice(&data_type.to_le_bytes());
     out.extend_from_slice(data);
     out
 }
 
-/// Успешный ответ на запись `0x4D`: `CD 00 00 00` (4 байта; PCAP).
+/// Успешный ответ на запись `0x4D`: `CD 00 00 00` (4 байта; PCAP;
+/// раскладка NX102: svc, reserved, status, addl).
 fn cip_write_ok_reply() -> Vec<u8> {
-    vec![0xCD, ST_OK, 0x00, 0x00]
+    vec![0xCD, 0x00, ST_OK, 0x00]
 }
 
-/// Ошибка пути/данных записи: `[0xCD, status, 0, 0]`.
+/// Ошибка пути/данных записи: `[0xCD|0x80, 0x00, status, 0x00]`
+/// (раскладка NX102; см. [`cip_status_reply`]).
 fn cip_write_error_reply(status: u8) -> Vec<u8> {
     cip_status_reply(SVC_WRITE_TAG, status)
 }
@@ -880,7 +884,7 @@ fn handle_metadata(cip: &[u8]) -> Vec<u8> {
     match nn {
         Some(nn) => {
             // `CB 00 00 00 6B 00 NN 00 NN 00 00 00` (NN встречается дважды).
-            let mut out = vec![0xCB, ST_OK, 0x00, 0x00];
+            let mut out = vec![0xCB, 0x00, ST_OK, 0x00];
             out.extend_from_slice(&[0x6B, 0x00]);
             out.extend_from_slice(&nn.to_le_bytes());
             out.extend_from_slice(&nn.to_le_bytes());
@@ -1334,8 +1338,8 @@ impl MockPlc {
         let db = Arc::new(db);
         let options = Arc::new(options);
         // Счётчик обработанных запросов (динамический сценарий): общий для
-        // всех соединений имитатора.
-        let request_counter = AtomicU32::new(0);
+        // всех соединений имитатора (Arc — на соединение-поток).
+        let request_counter = Arc::new(AtomicU32::new(0));
         // Счётчик сервисов записи (TASK13): read-only проверка.
         let write_count = Arc::new(AtomicU64::new(0));
 
@@ -1352,17 +1356,18 @@ impl MockPlc {
                             let counter = Arc::clone(&session_counter);
                             let flag = Arc::clone(&shutdown_bg);
                             let writes = Arc::clone(&write_bg);
-                            // Соединение обрабатываем в текущем потоке: тесты
-                            // работают с одним-двумя клиентами последовательно.
-                            serve_connection(
-                                stream,
-                                &db,
-                                &options,
-                                &counter,
-                                &flag,
-                                &request_counter,
-                                &writes,
-                            );
+                            let reqs = Arc::clone(&request_counter);
+                            // Один поток на соединение (review P0): поллер
+                            // держит одно соединение, write_path открывает
+                            // второе одновременно — при последовательном
+                            // accept-цикле второе голодало бы по таймауту.
+                            let _ = thread::Builder::new()
+                                .name("mock-plc-conn".to_owned())
+                                .spawn(move || {
+                                    serve_connection(
+                                        stream, &db, &options, &counter, &flag, &reqs, &writes,
+                                    );
+                                });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10));
@@ -1746,7 +1751,8 @@ mod tests {
                 &write_counter,
             );
             assert_eq!(reply[0], service.wrapping_add(0x80));
-            assert_eq!(reply[1], ST_SERVICE_NOT_SUPPORTED);
+            // Раскладка NX102: [0]=svc|0x80, [1]=reserved, [2]=general_status.
+            assert_eq!(reply[2], ST_SERVICE_NOT_SUPPORTED);
         }
         assert_eq!(write_counter.load(Ordering::Relaxed), 2);
     }
@@ -1785,7 +1791,7 @@ mod tests {
 
         // 1. Скаляр `Adim_Bukum = true` (BOOL): запись принята, чтение эхоит.
         let reply = call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)));
-        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        assert_eq!(reply, vec![0xCD, 0x00, ST_OK, 0x00]);
         let reply = call(&build_read_tag_request(
             &encode_symbolic_segment(TAG_ADIM_BUKUM),
             1,
@@ -1800,7 +1806,7 @@ mod tests {
             &[9, 4],
             WriteValue::Lreal(0.0),
         ));
-        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        assert_eq!(reply, vec![0xCD, 0x00, ST_OK, 0x00]);
         let reply = call(&build_read_tag_request(
             &encode_tag_path(TAG_AXIS_STATUS, &[9, 4]),
             1,
@@ -1811,7 +1817,7 @@ mod tests {
         // 3. Бит `Selections[0]` (BOOL[32]): базовая маска 0x008002AE (бит 0 = 0);
         //    запись ставит бит, остальные сохраняются.
         let reply = call(&write_request(TAG_SELECTIONS, &[0], WriteValue::Bool(true)));
-        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        assert_eq!(reply, vec![0xCD, 0x00, ST_OK, 0x00]);
         let reply = call(&build_read_tag_request(
             &encode_symbolic_segment(TAG_SELECTIONS),
             1,
@@ -1836,7 +1842,7 @@ mod tests {
         let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
 
         let reply = call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)));
-        assert_eq!(reply, vec![0xCD, ST_SERVICE_NOT_SUPPORTED, 0x00, 0x00]);
+        assert_eq!(reply, vec![0xCD, 0x00, ST_SERVICE_NOT_SUPPORTED, 0x00]);
         // Значение не изменилось (базовый false).
         let reply = call(&build_read_tag_request(
             &encode_symbolic_segment(TAG_ADIM_BUKUM),
@@ -1858,7 +1864,7 @@ mod tests {
             &counter,
             &writes,
         );
-        assert_eq!(reply, vec![0xD3, ST_SERVICE_NOT_SUPPORTED, 0x00, 0x00]);
+        assert_eq!(reply, vec![0xD3, 0x00, ST_SERVICE_NOT_SUPPORTED, 0x00]);
     }
 
     #[test]
@@ -1873,7 +1879,7 @@ mod tests {
         let mut probed = HashSet::new();
         let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
 
-        let unknown = vec![0xCD, ST_PATH_DESTINATION_UNKNOWN, 0x00, 0x00];
+        let unknown = vec![0xCD, 0x00, ST_PATH_DESTINATION_UNKNOWN, 0x00];
 
         // Пустой путь.
         assert_eq!(call(&[SVC_WRITE_TAG, 0x00, 0x00, 0x00]), unknown);
