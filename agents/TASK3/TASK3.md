@@ -210,3 +210,14 @@
     `type_complexity`, `needless_range_loop`, `redundant_guards`, `map_err(Into::into)`,
     `op_ref`, `while_let_loop`);
   - `cargo test` — 12 наборов, все ok: cnc-geom 41+2+2, cnc-model 49+4, cnc-plc 46+10.
+
+### 2026-12-22 — статус коммита
+- Коммит TASK3: `1fcaa50` — «TASK3: крейт cnc-geom — прямой STEP → Centerline → BukumStep[]
+  + 3D-превью» (14 файлов, +5265/−7; включает правило 12 в `AGENTS.md` и правку опечатки
+  в `agents/TASK2/TASK2.md`).
+- `git log -n 2`:
+  - `1fcaa50` TASK3: крейт cnc-geom — прямой STEP → Centerline → BukumStep[] + 3D-превью
+  - `8c0c963` TASK2: протокол — статус коммита (git log -n 2)
+- Пуш в `origin` (https://github.com/skokovin/omron3h.git) из этого окружения невыполним:
+  нет учётных данных GitHub (нет `gh`, `~/.netrc`, SSH-ключа, credential helper).
+  Коммит готов к пушу — выполнить при наличии доступа.
