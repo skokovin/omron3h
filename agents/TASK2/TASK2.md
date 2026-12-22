@@ -184,3 +184,15 @@ parsed 0004 → Delme: kalıp=1, ilerleme=500, döndürme=-179
 
 **READ-ONLY соблюдено**: `/home/user1/omron/machine` и VB-исходники не изменялись
 (только чтение в тестах/скриптах верификации).
+
+### 2026-12-22 — коммит (правило 9)
+
+`git log -n 2`:
+```
+adc4306 TASK2: крейт cnc-model — модель станка + кодеки рецептов/CSV/ALARMS
+4b30ceb TASK1: workspace omron3h + READ-ONLY крейт cnc-plc (eip/cip/tags/poller/mock_plc/check)
+```
+
+Примечание: git remote в workspace НЕ настроен — коммит локальный (`master`).
+Файл протокола обновлён статусом коммита отдельным коммитом (хэш выше — от
+кода+документации; этот addendum не входит в `adc4306`).
