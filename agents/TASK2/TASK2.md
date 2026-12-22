@@ -67,7 +67,7 @@ Workspace `/home/user1/rustprojects/omron3h` содержит рабочий REA
 
 ## Шаг 3 — бинарные рецепты (`src/binary_recipe.rs`)
 - Запись 6 B ASCII, NUL-дополнение; разделитель `.` (на чтении также `,`);
-- `BinaryRecipe { bukom_rows[50][20], extra_rows, settings[20][20], selections[32],
+- `BinaryRecipe { bukum_rows[50][20], extra_rows, settings[20][20], selections[32],
   truncated_tail }`;
 - парсинг 26591 B (хвост `False`/`True` без NUL → `Selections[31]`, `truncated_tail=true`)
   и 26592 B; иначе `InvalidLength`;

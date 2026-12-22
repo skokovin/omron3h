@@ -1,0 +1,14 @@
+[package]
+name = "cnc-geom"
+description = "Прямой конвейер STEP -> Centerline -> BukumStep + 3D-превью трубы (TASK3 omron3h), без LRA/YBC"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+thiserror.workspace = true
+ruststep = "0.4.0"
+cnc-model = { path = "../cnc-model" }
+
+[dev-dependencies]
+anyhow.workspace = true
