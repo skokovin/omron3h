@@ -1,0 +1,902 @@
+//! Локальный имитатор Omron NX102-1200 (rev 2.9) на `std::net::TcpListener`.
+//!
+//! Назначение: интеграционные тесты `cnc-plc` без реального ПЛК и отладочный
+//! бинарник `mock-plc` (CLI `--bind`, дефолт `127.0.0.1:14481`).
+//!
+//! Поддерживаются только **чтение**-сервисы (правило 8 `AGENTS.md`):
+//! - `0x0063` ListIdentity (50 B ответ, `"NX102-1200"` rev 2.9);
+//! - `0x0065` RegisterSession (новый дескриптор сессии);
+//! - `0x0066` UnregisterSession (соединение закрывается БЕЗ ответа);
+//! - `0x006F` SendRRData с CIP-запросами:
+//!   - `0x4B` — метаданные (`NN` из `PCAP_SUMMARY.md`); неизвестный тег
+//!     (например, `yil`) -> `CB 00 05 00` (4 B, без данных);
+//!   - `0x4C + 0x80 0x03` — чанковое чтение массивов точно по `offset`/`chunk`
+//!     (включая разрез `LREAL` на границе 492 B); опционально
+//!     `require_metadata`: чанк без предыдущего `0x4B` для этого тега в
+//!     текущем соединении -> статус `0x05`;
+//!   - `0x4C + 0x28/0x29` — точечные `[i][j]`; выход за границы -> `0x05`;
+//!   - `0x4C` без индексов: `0x11` на 2D-массивах; `BOOL[32]` -> 4 B `u32`
+//!     (`Selections = 0x008002AE`); скаляры — значения из живого `probe_log`;
+//!   - `0x52` -> `0x08` (Service not supported, NX102 rev 2.9);
+//!   - любые `0x4D`/`0x53` -> `0x08` (запись не поддерживается — mock их
+//!     НЕ реализует и не реализует).
+//!
+//! Данные массивов детерминированы: `values[i] = i * 0.125 + 1.0`
+//! (`BukumData[0][0]` по формуле и так равен `1.0`), плюс overrides значений
+//! из живого `probe_log` для `[0][0]` массивов и скаляров.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::tags::{
+    AXIS_STATUS_COLS, AXIS_STATUS_ROWS, BUKUM_DATA_COLS, BUKUM_DATA_ROWS,
+    MANUAL_SETTINGS_DEFAULT_COLS, MANUAL_SETTINGS_DEFAULT_ROWS, PAR_SETTINGS_COLS,
+    PAR_SETTINGS_ROWS, SETTINGS_COLS, SETTINGS_ROWS, TAG_ADIM_BUKUM, TAG_AKTIF_ADIM,
+    TAG_ARABA_INPUTS, TAG_ARABA_OUTPUTS, TAG_AXIS_STATUS, TAG_BUKUM_DATA, TAG_CARPA_DURUM,
+    TAG_KAGA_S_S_INPUTS, TAG_KAGA_S_S_OUTPUTS, TAG_KAGA_Y_A_INPUTS, TAG_KAGA_Y_A_OUTPUTS,
+    TAG_MANUAL_AXIS, TAG_MANUAL_SETTINGS, TAG_NX_INPUT_W0, TAG_NX_OUTPUT_W0, TAG_PAR_SELECTIONS,
+    TAG_PAR_SETTINGS, TAG_ROTASYON_INPUTS, TAG_ROTASYON_OUTPUTS, TAG_SELECTIONS, TAG_SETTINGS,
+    TAG_TOPLAM_BORU_BOYU,
+};
+
+// --- Коды сервисов/статусов (только чтение; записи нет) ---
+
+const CMD_LIST_IDENTITY: u16 = 0x0063;
+const CMD_REGISTER_SESSION: u16 = 0x0065;
+const CMD_UNREGISTER_SESSION: u16 = 0x0066;
+const CMD_SEND_RR_DATA: u16 = 0x006F;
+
+const ITEM_UNCONNECTED_DATA: u16 = 0x00B2;
+
+const SVC_READ_TAG: u8 = 0x4C;
+const SVC_READ_TAG_METADATA: u8 = 0x4B;
+const SVC_READ_FRAGMENTED: u8 = 0x52; // мёртвый сервис -> 0x08
+const SVC_WRITE_TAG: u8 = 0x4D; // запись не поддерживается -> 0x08
+const SVC_WRITE_TAG_FRAGMENTED: u8 = 0x53; // запись не поддерживается -> 0x08
+
+const ST_OK: u8 = 0x00;
+const ST_PATH_DESTINATION_UNKNOWN: u8 = 0x05;
+const ST_INVALID_2D_NO_INDICES: u8 = 0x11;
+const ST_SERVICE_NOT_SUPPORTED: u8 = 0x08;
+
+/// Тип данных `LREAL` (`0x00CB`) — все массивы мока.
+const DT_LREAL: u16 = 0x00CB;
+/// Тип данных `BOOL` (`0x00C1`) — `Adim_Bukum`, `BOOL[32]`.
+const DT_BOOL: u16 = 0x00C1;
+/// Тип данных `INT` (`0x00C3`) — `AktifAdim`.
+const DT_INT: u16 = 0x00C3;
+/// Тип данных `UDINT` (`0x00C8`) — входы/выходы.
+const DT_UDINT: u16 = 0x00C8;
+/// Тип данных `WORD` (`0x00D2`) — `NX_INPUT_W0`/`NX_OUTPUT_W0`.
+const DT_WORD: u16 = 0x00D2;
+
+/// Таблица `NN` метаданных (u16 LE) из `PCAP_SUMMARY.md` (§4).
+const METADATA_NN: &[(&str, u16)] = &[
+    ("StartEN_psw", 0x008E),
+    ("ParSettings", 0x0063),
+    ("ParSelections", 0x0018),
+    ("AxisStatus", 0x0009),
+    ("BukumData", 0x0015),
+    ("gun", 0x001F),
+    ("ay", 0x0115),
+    ("bugun", 0x003E),
+    ("Settings", 0x00DF),
+    ("Selections", 0x00D1),
+    ("ToplamBoruBoyu", 0x00E8),
+    ("CarpmaDurum", 0x00BB),
+];
+
+/// Значение `Selections` из живого ПЛК (PCAP: `AE 02 80 00` = `0x008002AE`).
+const SELECTIONS_MASK: u32 = 0x0080_02AE;
+/// `ParSelections`/`ManualAxis` в PCAP как скаляры не читались —
+/// детерминированные заглушки для тестов.
+const PAR_SELECTIONS_MASK: u32 = 0x0000_0007;
+const MANUAL_AXIS_MASK: u32 = 0x0000_0001;
+
+/// Опции имитатора.
+#[derive(Debug, Clone)]
+pub struct MockOptions {
+    /// Требовать `0x4B` перед каждым чанковым чтением (`0x80 03`) в рамках
+    /// одного TCP-соединения; без него — статус `0x05`. Для теста `0x4B`.
+    pub require_metadata: bool,
+    /// Размеры `ManualSettings` (строки, столбцы); дефолт `32×5` = 1280 B.
+    pub manual_settings_dims: (usize, usize),
+}
+
+impl Default for MockOptions {
+    fn default() -> Self {
+        Self {
+            require_metadata: false,
+            manual_settings_dims: (MANUAL_SETTINGS_DEFAULT_ROWS, MANUAL_SETTINGS_DEFAULT_COLS),
+        }
+    }
+}
+
+/// Идентификатор производителя Omron / устройство NX102: тело ответа
+/// ListIdentity (50 B, CPF-элемент `0x000C`, rev 2.9).
+fn list_identity_body() -> [u8; 50] {
+    let mut b = [0u8; 50];
+    b[0..2].copy_from_slice(&1u16.to_le_bytes()); // item_count = 1
+    b[2..4].copy_from_slice(&0x000Cu16.to_le_bytes()); // type_id = 0x000C
+    b[4..6].copy_from_slice(&44u16.to_le_bytes()); // item_len = 44
+    b[6..8].copy_from_slice(&1u16.to_le_bytes()); // encapsulation_version
+                                                  // sockaddr (16 B, BE): 127.0.0.1:14481
+    b[8] = 0x00;
+    b[9] = 0x02;
+    b[10] = 0x38;
+    b[11] = 0x91;
+    b[12] = 0x7F;
+    b[13] = 0x00;
+    b[14] = 0x00;
+    b[15] = 0x01;
+    b[24..26].copy_from_slice(&0x0019u16.to_le_bytes()); // vendor_id (Omron)
+    b[26..28].copy_from_slice(&0x000Cu16.to_le_bytes()); // device_type
+    b[28..30].copy_from_slice(&0x03E8u16.to_le_bytes()); // product_code
+    b[30] = 2; // revision_major
+    b[31] = 9; // revision_minor
+    b[32..34].copy_from_slice(&0u16.to_le_bytes()); // status
+    b[34..38].copy_from_slice(&0x0012_3456u32.to_le_bytes()); // serial_number
+    b[38] = 10; // name_len
+    b[39..49].copy_from_slice(b"NX102-1200"); // product_name
+    b[49] = 0x00; // state
+    b
+}
+
+/// Значение одного скалярного тега.
+#[derive(Debug, Clone, Copy)]
+enum Scalar {
+    /// BOOL (`Adim_Bukum`; ответ — 2 байта данных).
+    Bool(bool),
+    /// INT (`AktifAdim`).
+    Int(i16),
+    /// LREAL (`ToplamBoruBoyu`, `CarpmaDurum`).
+    Lreal(f64),
+    /// WORD (`NX_INPUT_W0`, `NX_OUTPUT_W0`).
+    Word(u16),
+    /// UDINT (входы/выходы).
+    Udint(u32),
+    /// `BOOL[32]` (u32 LE bitmask).
+    Bool32(u32),
+}
+
+impl Scalar {
+    /// Код типа CIP в ответе.
+    const fn data_type(self) -> u16 {
+        match self {
+            Self::Bool(_) | Self::Bool32(_) => DT_BOOL,
+            Self::Int(_) => DT_INT,
+            Self::Lreal(_) => DT_LREAL,
+            Self::Word(_) => DT_WORD,
+            Self::Udint(_) => DT_UDINT,
+        }
+    }
+
+    /// Сырые байты данных (после `data_type`).
+    fn data(self) -> Vec<u8> {
+        match self {
+            Self::Bool(v) => {
+                // живой probe_log: `Adim_Bukum` = BOOL с 2 байтами данных.
+                vec![u8::from(v), 0]
+            }
+            Self::Int(v) => v.to_le_bytes().to_vec(),
+            Self::Lreal(v) => v.to_le_bytes().to_vec(),
+            Self::Word(v) => v.to_le_bytes().to_vec(),
+            Self::Udint(v) => v.to_le_bytes().to_vec(),
+            Self::Bool32(mask) => mask.to_le_bytes().to_vec(),
+        }
+    }
+}
+
+/// Состояние базы тегов имитатора.
+struct MockDb {
+    /// Имя -> сырые байты 2D-массива (row-major, LREAL).
+    arrays: HashMap<String, Vec<u8>>,
+    /// Имя -> (rows, cols) для 2D-массивов.
+    dims: HashMap<String, (usize, usize)>,
+    /// Имя -> скаляр.
+    scalars: HashMap<String, Scalar>,
+}
+
+/// Детерминированное заполнение LREAL-массива: `i * 0.125 + 1.0`.
+fn lreal_array(count: usize, first_override: Option<f64>) -> Vec<u8> {
+    let mut values: Vec<f64> = (0..count).map(|i| i as f64 * 0.125 + 1.0).collect();
+    if let Some(v) = first_override {
+        if let Some(slot) = values.first_mut() {
+            *slot = v;
+        }
+    }
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn build_db(manual_dims: (usize, usize)) -> MockDb {
+    let mut arrays: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut dims: HashMap<String, (usize, usize)> = HashMap::new();
+
+    let add_array = |name: &str,
+                     rows: usize,
+                     cols: usize,
+                     first_override: Option<f64>,
+                     arrays: &mut HashMap<String, Vec<u8>>,
+                     dims: &mut HashMap<String, (usize, usize)>| {
+        arrays.insert(name.to_owned(), lreal_array(rows * cols, first_override));
+        dims.insert(name.to_owned(), (rows, cols));
+    };
+
+    add_array(
+        TAG_AXIS_STATUS,
+        AXIS_STATUS_ROWS,
+        AXIS_STATUS_COLS,
+        Some(2800.001008893298),
+        &mut arrays,
+        &mut dims,
+    );
+    add_array(
+        TAG_PAR_SETTINGS,
+        PAR_SETTINGS_ROWS,
+        PAR_SETTINGS_COLS,
+        Some(749.0),
+        &mut arrays,
+        &mut dims,
+    );
+    add_array(
+        TAG_SETTINGS,
+        SETTINGS_ROWS,
+        SETTINGS_COLS,
+        Some(411.95),
+        &mut arrays,
+        &mut dims,
+    );
+    add_array(
+        TAG_BUKUM_DATA,
+        BUKUM_DATA_ROWS,
+        BUKUM_DATA_COLS,
+        Some(1.0),
+        &mut arrays,
+        &mut dims,
+    );
+    add_array(
+        TAG_MANUAL_SETTINGS,
+        manual_dims.0,
+        manual_dims.1,
+        Some(130.0),
+        &mut arrays,
+        &mut dims,
+    );
+
+    let mut scalars: HashMap<String, Scalar> = HashMap::new();
+    // Значения из живого probe_log (`omron_test/logs/probe_log (1).txt`);
+    // где probe не давал значений — детерминированные заглушки.
+    scalars.insert(TAG_AKTIF_ADIM.to_owned(), Scalar::Int(0));
+    scalars.insert(TAG_ADIM_BUKUM.to_owned(), Scalar::Bool(false));
+    scalars.insert(
+        TAG_TOPLAM_BORU_BOYU.to_owned(),
+        Scalar::Lreal(3889.9541993333332),
+    );
+    scalars.insert(TAG_CARPA_DURUM.to_owned(), Scalar::Lreal(0.0));
+    scalars.insert(TAG_NX_INPUT_W0.to_owned(), Scalar::Word(0x6B62));
+    scalars.insert(TAG_NX_OUTPUT_W0.to_owned(), Scalar::Word(0x0000));
+    scalars.insert(TAG_ARABA_INPUTS.to_owned(), Scalar::Udint(0x0000_0000));
+    scalars.insert(TAG_ROTASYON_INPUTS.to_owned(), Scalar::Udint(0x0120_0000));
+    scalars.insert(TAG_KAGA_S_S_INPUTS.to_owned(), Scalar::Udint(0x015C_0000));
+    scalars.insert(TAG_KAGA_Y_A_INPUTS.to_owned(), Scalar::Udint(0x017B_0000));
+    scalars.insert(TAG_ARABA_OUTPUTS.to_owned(), Scalar::Udint(0x0000_0000));
+    scalars.insert(TAG_ROTASYON_OUTPUTS.to_owned(), Scalar::Udint(0x0001_0000));
+    scalars.insert(TAG_KAGA_S_S_OUTPUTS.to_owned(), Scalar::Udint(0x0004_0000));
+    scalars.insert(TAG_KAGA_Y_A_OUTPUTS.to_owned(), Scalar::Udint(0x0002_0000));
+    scalars.insert(TAG_SELECTIONS.to_owned(), Scalar::Bool32(SELECTIONS_MASK));
+    scalars.insert(
+        TAG_PAR_SELECTIONS.to_owned(),
+        Scalar::Bool32(PAR_SELECTIONS_MASK),
+    );
+    scalars.insert(TAG_MANUAL_AXIS.to_owned(), Scalar::Bool32(MANUAL_AXIS_MASK));
+
+    MockDb {
+        arrays,
+        dims,
+        scalars,
+    }
+}
+
+/// Разобранный CIP-путь запроса `0x4C`.
+#[derive(Debug, Default)]
+struct CipPath {
+    /// Имя тега (символьный сегмент `0x91`).
+    name: Option<String>,
+    /// Индексы Element ID (`0x28`/`0x29`).
+    indices: Vec<u16>,
+    /// Сегмент чанка `0x80 0x03`: (offset, chunk_len).
+    chunk: Option<(u32, u16)>,
+}
+
+/// Разбирает путь CIP-запроса чтения (сегменты после `0x4C <path_words>`).
+fn parse_cip_path(path: &[u8]) -> Result<CipPath, u8> {
+    // Возвращает статус CIP-ошибки при неверном пути.
+    let mut out = CipPath::default();
+    let mut p = 0usize;
+    let mut saw_symbolic = false;
+    while p < path.len() {
+        match path[p] {
+            0x91 if !saw_symbolic => {
+                if p + 1 >= path.len() {
+                    return Err(ST_PATH_DESTINATION_UNKNOWN);
+                }
+                let len = usize::from(path[p + 1]);
+                if p + 2 + len > path.len() {
+                    return Err(ST_PATH_DESTINATION_UNKNOWN);
+                }
+                let name = String::from_utf8_lossy(&path[p + 2..p + 2 + len]).into_owned();
+                out.name = Some(name);
+                saw_symbolic = true;
+                p += 2 + len;
+                if !len.is_multiple_of(2) {
+                    p += 1; // выравнивающий 0x00
+                }
+            }
+            0x28 => {
+                if p + 1 >= path.len() {
+                    return Err(ST_PATH_DESTINATION_UNKNOWN);
+                }
+                out.indices.push(u16::from(path[p + 1]));
+                p += 2;
+            }
+            0x29 => {
+                if p + 3 >= path.len() {
+                    return Err(ST_PATH_DESTINATION_UNKNOWN);
+                }
+                // 0x29 0x00 <idx u16 LE>
+                out.indices
+                    .push(u16::from_le_bytes([path[p + 2], path[p + 3]]));
+                p += 4;
+            }
+            0x80 if p + 1 < path.len() && path[p + 1] == 0x03 => {
+                if p + 7 >= path.len() {
+                    return Err(ST_PATH_DESTINATION_UNKNOWN);
+                }
+                let offset =
+                    u32::from_le_bytes([path[p + 2], path[p + 3], path[p + 4], path[p + 5]]);
+                let chunk = u16::from_le_bytes([path[p + 6], path[p + 7]]);
+                out.chunk = Some((offset, chunk));
+                p += 8;
+            }
+            _ => return Err(ST_PATH_DESTINATION_UNKNOWN),
+        }
+    }
+    if !saw_symbolic {
+        return Err(ST_PATH_DESTINATION_UNKNOWN);
+    }
+    Ok(out)
+}
+
+/// Собирает ответ CIP с общим статусом ошибки: `[svc|0x80, status, 0, 0]`.
+fn cip_status_reply(service: u8, status: u8) -> Vec<u8> {
+    vec![service.wrapping_add(0x80), status, 0x00, 0x00]
+}
+
+/// Собирает успешный ответ чтения: `[0xCC, 0x00, 0x00, 0x00, data_type, data...]`.
+fn cip_read_reply(data_type: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xCC, ST_OK, 0x00, 0x00];
+    out.extend_from_slice(&data_type.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// Обрабатывает CIP-запрос из SendRRData; возвращает CIP-ответ.
+///
+/// `probed` — теги, для которых в текущем соединении уже прочитан `0x4B`
+/// (используется только при `options.require_metadata`).
+fn handle_cip_request(
+    cip: &[u8],
+    db: &MockDb,
+    options: &MockOptions,
+    probed: &mut HashSet<String>,
+) -> Vec<u8> {
+    if cip.is_empty() {
+        return cip_status_reply(0x00, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    match cip[0] {
+        SVC_READ_TAG_METADATA => handle_metadata(cip),
+        SVC_READ_TAG => handle_read_tag(cip, db, options, probed),
+        SVC_READ_FRAGMENTED => {
+            // NX102 rev 2.9: Read Tag Fragmented не поддерживается.
+            cip_status_reply(SVC_READ_FRAGMENTED, ST_SERVICE_NOT_SUPPORTED)
+        }
+        SVC_WRITE_TAG | SVC_WRITE_TAG_FRAGMENTED => {
+            // Строго READ-ONLY: запись не поддерживается (и не реализована).
+            cip_status_reply(cip[0], ST_SERVICE_NOT_SUPPORTED)
+        }
+        other => cip_status_reply(other, ST_SERVICE_NOT_SUPPORTED),
+    }
+}
+
+/// Сервис `0x4B`: метаданные тега.
+fn handle_metadata(cip: &[u8]) -> Vec<u8> {
+    // Формат запроса: 4B 02 20 6A 24 00 <len u16 LE> <name>.
+    if cip.len() < 8 {
+        return cip_status_reply(SVC_READ_TAG_METADATA, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let name_len = u16::from_le_bytes([cip[6], cip[7]]) as usize;
+    if cip.len() < 8 + name_len {
+        return cip_status_reply(SVC_READ_TAG_METADATA, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let name = &cip[8..8 + name_len];
+    // Имя может быть не ASCII — сравниваем как байты.
+    let nn = METADATA_NN
+        .iter()
+        .find(|(tag, _)| tag.as_bytes() == name)
+        .map(|(_, nn)| *nn);
+    match nn {
+        Some(nn) => {
+            // `CB 00 00 00 6B 00 NN 00 NN 00 00 00` (NN встречается дважды).
+            let mut out = vec![0xCB, ST_OK, 0x00, 0x00];
+            out.extend_from_slice(&[0x6B, 0x00]);
+            out.extend_from_slice(&nn.to_le_bytes());
+            out.extend_from_slice(&nn.to_le_bytes());
+            out.extend_from_slice(&[0x00, 0x00]);
+            out
+        }
+        None => {
+            // Как для `yil`: тега нет в таблице тегов ПЛК -> `CB 00 05 00`.
+            vec![0xCB, ST_OK, 0x05, 0x00]
+        }
+    }
+}
+
+/// Сервис `0x4C`: чтение тега (чанк / элемент / скаляр).
+fn handle_read_tag(
+    cip: &[u8],
+    db: &MockDb,
+    options: &MockOptions,
+    probed: &mut HashSet<String>,
+) -> Vec<u8> {
+    if cip.len() < 2 {
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let path_words = usize::from(cip[1]);
+    let path_end = 2 + path_words * 2;
+    if cip.len() < path_end {
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let path = parse_cip_path(&cip[2..path_end]);
+    let path = match path {
+        Ok(p) => p,
+        Err(status) => return cip_status_reply(SVC_READ_TAG, status),
+    };
+    let name = match &path.name {
+        Some(n) => n.clone(),
+        None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
+    };
+    // Имя со скобками (например, `AxisStatus[0]`) — тег не найден.
+    if name.contains('[') || name.contains(']') {
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+
+    if let Some((offset, chunk_len)) = path.chunk {
+        handle_chunk_read(&name, offset, chunk_len, db, options, probed)
+    } else if path.indices.is_empty() {
+        handle_scalar_or_bool32(&name, db)
+    } else {
+        handle_element_read(&name, &path.indices, db)
+    }
+}
+
+/// Чанковое чтение `0x4C + 0x80 0x03`: точная нарезка сырых байтов массива.
+fn handle_chunk_read(
+    name: &str,
+    offset: u32,
+    chunk_len: u16,
+    db: &MockDb,
+    options: &MockOptions,
+    probed: &mut HashSet<String>,
+) -> Vec<u8> {
+    if options.require_metadata && !probed.contains(name) {
+        // Чанк без предшествующего 0x4B для этого тега в текущем соединении.
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let bytes = match db.arrays.get(name) {
+        Some(b) => b,
+        None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
+    };
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = start.saturating_add(usize::from(chunk_len));
+    if end > bytes.len() {
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    // data_type присутствует во ВСЕХ чанках (включая continuation) — TASK1.
+    cip_read_reply(DT_LREAL, &bytes[start..end])
+}
+
+/// Точечное чтение `[i][j]` 2D-массива; границы -> `0x05`.
+fn handle_element_read(name: &str, indices: &[u16], db: &MockDb) -> Vec<u8> {
+    let (rows, cols) = match db.dims.get(name) {
+        Some(d) => *d,
+        None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
+    };
+    if indices.len() != 2 {
+        // Не 2 индекса на 2D-массиве — неясный путь.
+        return cip_status_reply(SVC_READ_TAG, ST_INVALID_2D_NO_INDICES);
+    }
+    let (i, j) = (usize::from(indices[0]), usize::from(indices[1]));
+    if i >= rows || j >= cols {
+        return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let bytes = &db.arrays[name];
+    let start = (i * cols + j) * 8;
+    cip_read_reply(DT_LREAL, &bytes[start..start + 8])
+}
+
+/// Чтение без индексов: `BOOL[32]` / скаляры; 2D-массив без индексов -> `0x11`.
+fn handle_scalar_or_bool32(name: &str, db: &MockDb) -> Vec<u8> {
+    if db.dims.contains_key(name) {
+        // 2D-массив без индексов.
+        return cip_status_reply(SVC_READ_TAG, ST_INVALID_2D_NO_INDICES);
+    }
+    match db.scalars.get(name) {
+        Some(scalar) => cip_read_reply(scalar.data_type(), &scalar.data()),
+        None => cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
+    }
+}
+
+/// Извлекает CIP-payload из тела ответа/запроса SendRRData (элемент `0x00B2`).
+fn extract_cip_item(body: &[u8]) -> Option<&[u8]> {
+    if body.len() < 8 {
+        return None;
+    }
+    let item_count = u16::from_le_bytes([body[6], body[7]]) as usize;
+    let mut offset = 8usize;
+    for _ in 0..item_count {
+        if body.len() < offset + 4 {
+            return None;
+        }
+        let item_type = u16::from_le_bytes([body[offset], body[offset + 1]]);
+        let item_len = u16::from_le_bytes([body[offset + 2], body[offset + 3]]) as usize;
+        offset += 4;
+        if body.len() < offset + item_len {
+            return None;
+        }
+        if item_type == ITEM_UNCONNECTED_DATA {
+            return Some(&body[offset..offset + item_len]);
+        }
+        offset += item_len;
+    }
+    None
+}
+
+/// Собирает кадр ответа SendRRData (заголовок 24 B + CPF-элементы).
+fn send_rr_frame(session: u32, ctx: u64, cip_payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 4 + 4 + cip_payload.len());
+    body.extend_from_slice(&0u32.to_le_bytes()); // interface_handle
+    body.extend_from_slice(&0u16.to_le_bytes()); // timeout
+    body.extend_from_slice(&2u16.to_le_bytes()); // item_count
+    body.extend_from_slice(&0x0000u16.to_le_bytes()); // item1: Null Address
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&ITEM_UNCONNECTED_DATA.to_le_bytes()); // item2
+    body.extend_from_slice(&(cip_payload.len() as u16).to_le_bytes());
+    body.extend_from_slice(cip_payload);
+
+    let mut frame = vec![0u8; 24];
+    frame[0..2].copy_from_slice(&CMD_SEND_RR_DATA.to_le_bytes());
+    frame[2..4].copy_from_slice(&(body.len() as u16).to_le_bytes());
+    frame[4..8].copy_from_slice(&session.to_le_bytes());
+    frame[8..12].copy_from_slice(&0u32.to_le_bytes()); // status
+    frame[12..20].copy_from_slice(&ctx.to_le_bytes()); // эхо sender_context
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// Кадр ответа с произвольным кодом статуса инкапсуляции.
+fn encapsulation_frame(command: u16, session: u32, status: u32, ctx: u64, body: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8; 24];
+    frame[0..2].copy_from_slice(&command.to_le_bytes());
+    frame[2..4].copy_from_slice(&(body.len() as u16).to_le_bytes());
+    frame[4..8].copy_from_slice(&session.to_le_bytes());
+    frame[8..12].copy_from_slice(&status.to_le_bytes());
+    frame[12..20].copy_from_slice(&ctx.to_le_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Обслуживает одно TCP-соединение до его закрытия клиентом.
+fn serve_connection(
+    mut stream: TcpStream,
+    db: &MockDb,
+    options: &MockOptions,
+    session_counter: &AtomicU32,
+    shutdown: &AtomicBool,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    // Теги, для которых в этом соединении прочитан 0x4B (require_metadata).
+    let mut probed: HashSet<String> = HashSet::new();
+    let mut session = 0u32;
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut head = [0u8; 24];
+        if stream.read_exact(&mut head).is_err() {
+            return; // клиент закрыл соединение
+        }
+        let command = u16::from_le_bytes([head[0], head[1]]);
+        let length = u16::from_le_bytes([head[2], head[3]]) as usize;
+        let ctx = u64::from_le_bytes(head[12..20].try_into().unwrap_or([0; 8]));
+        let mut body = vec![0u8; length];
+        if length > 0 && stream.read_exact(&mut body).is_err() {
+            return;
+        }
+
+        match command {
+            CMD_LIST_IDENTITY => {
+                let body = list_identity_body();
+                let frame = encapsulation_frame(command, session, 0, ctx, &body);
+                if stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+            CMD_REGISTER_SESSION => {
+                session = session_counter.fetch_add(1, Ordering::Relaxed);
+                let frame = encapsulation_frame(command, session, 0, ctx, &[]);
+                if stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+            CMD_UNREGISTER_SESSION => {
+                // NX закрывает соединение без ответа на UnregisterSession.
+                return;
+            }
+            CMD_SEND_RR_DATA => {
+                let cip = match extract_cip_item(&body) {
+                    Some(c) => c,
+                    None => {
+                        let frame = encapsulation_frame(
+                            command,
+                            session,
+                            0x0000_0100, // invalid connection parameter? -> статус
+                            ctx,
+                            &[],
+                        );
+                        let _ = stream.write_all(&frame);
+                        continue;
+                    }
+                };
+                // Отметка 0x4B для require_metadata.
+                if cip[0] == SVC_READ_TAG_METADATA && cip.len() >= 8 {
+                    let name_len = u16::from_le_bytes([cip[6], cip[7]]) as usize;
+                    if cip.len() >= 8 + name_len {
+                        probed.insert(String::from_utf8_lossy(&cip[8..8 + name_len]).into_owned());
+                    }
+                }
+                let cip_reply = handle_cip_request(cip, db, options, &mut probed);
+                let frame = send_rr_frame(session, ctx, &cip_reply);
+                if stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+            other => {
+                let frame = encapsulation_frame(other, session, 0x0000_0001, ctx, &[]);
+                if stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Локальный имитатор NX102-1200.
+///
+/// `MockPlc::start()` поднимает сервер на `127.0.0.1:0` (случайный порт,
+/// [`Self::addr`] возвращает фактический); `MockPlc::start_at(addr)` — на
+/// фиксированный адрес. Останов: [`Self::shutdown`] (или `Drop`). Повторный
+/// `start_at` на том же порту после `shutdown` работает (listener закрыт,
+/// `SO_REUSEADDR` у Rust по умолчанию).
+pub struct MockPlc {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockPlc {
+    /// Запуск на `127.0.0.1:0` (случайный свободный порт).
+    pub fn start() -> Result<Self, std::io::Error> {
+        Self::start_with_options("127.0.0.1:0", MockOptions::default())
+    }
+
+    /// Запуск на фиксированном адресе (например, для теста переподключения).
+    pub fn start_at(addr: impl ToSocketAddrs) -> Result<Self, std::io::Error> {
+        Self::start_with_options(addr, MockOptions::default())
+    }
+
+    /// Запуск с опциями (например, `require_metadata = true`).
+    pub fn start_with_options(
+        addr: impl ToSocketAddrs,
+        options: MockOptions,
+    ) -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let session_counter = Arc::new(AtomicU32::new(0x0001_0000));
+        let db = Arc::new(build_db(options.manual_settings_dims));
+        let options = Arc::new(options);
+
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("mock-plc".to_owned())
+            .spawn(move || {
+                while !shutdown_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let db = Arc::clone(&db);
+                            let options = Arc::clone(&options);
+                            let counter = Arc::clone(&session_counter);
+                            let flag = Arc::clone(&shutdown_bg);
+                            // Соединение обрабатываем в текущем потоке: тесты
+                            // работают с одним-двумя клиентами последовательно.
+                            serve_connection(stream, &db, &options, &counter, &flag);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            if shutdown_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr: local_addr,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    /// Фактический адрес (хост:порт) запущенного имитатора.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Остановить имитатор (закрыть listener и дождаться потока).
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MockPlc {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lreal_array_formula_and_override() {
+        let bytes = lreal_array(4, None);
+        assert_eq!(bytes.len(), 32);
+        // i * 0.125 + 1.0
+        assert_eq!(f64::from_le_bytes(bytes[0..8].try_into().unwrap()), 1.0);
+        assert_eq!(f64::from_le_bytes(bytes[8..16].try_into().unwrap()), 1.125);
+        assert_eq!(f64::from_le_bytes(bytes[24..32].try_into().unwrap()), 1.375);
+
+        let bytes = lreal_array(3, Some(42.0));
+        assert_eq!(f64::from_le_bytes(bytes[0..8].try_into().unwrap()), 42.0);
+        assert_eq!(f64::from_le_bytes(bytes[8..16].try_into().unwrap()), 1.125);
+    }
+
+    #[test]
+    fn list_identity_body_is_50_bytes_nx102() {
+        let body = list_identity_body();
+        assert_eq!(body.len(), 50);
+        assert_eq!(&body[2..4], &0x000Cu16.to_le_bytes());
+        assert_eq!(&body[39..49], b"NX102-1200");
+        assert_eq!(body[30], 2);
+        assert_eq!(body[31], 9);
+    }
+
+    #[test]
+    fn parse_cip_path_chunk_and_indices() {
+        // AxisStatus chunk: 91 0A "AxisStatus" 80 03 EC 01 00 00 EC 01
+        let mut path = vec![0x91, 0x0A];
+        path.extend_from_slice(b"AxisStatus");
+        path.extend_from_slice(&[0x80, 0x03, 0xEC, 0x01, 0x00, 0x00, 0xEC, 0x01]);
+        let parsed = parse_cip_path(&path).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("AxisStatus"));
+        assert_eq!(parsed.chunk, Some((492, 492)));
+        assert!(parsed.indices.is_empty());
+
+        // ParSettings[3][19]: 91 0B "ParSettings" 00 28 03 28 13
+        let mut path = vec![0x91, 0x0B];
+        path.extend_from_slice(b"ParSettings");
+        path.push(0x00);
+        path.extend_from_slice(&[0x28, 0x03, 0x28, 0x13]);
+        let parsed = parse_cip_path(&path).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("ParSettings"));
+        assert_eq!(parsed.indices, vec![3, 19]);
+        assert_eq!(parsed.chunk, None);
+
+        // 16-битный индекс: 29 00 2C 01 = 300
+        let path = [0x91, 0x02, b'a', b'b', 0x29, 0x00, 0x2C, 0x01];
+        let parsed = parse_cip_path(&path).unwrap();
+        assert_eq!(parsed.indices, vec![300]);
+
+        // Мусорный сегмент -> ошибка.
+        let path = [0x91, 0x02, b'a', b'b', 0x7F];
+        assert!(parse_cip_path(&path).is_err());
+    }
+
+    #[test]
+    fn metadata_table_has_pcap_n_values() {
+        let find = |tag: &str| {
+            METADATA_NN
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, nn)| *nn)
+        };
+        assert_eq!(find("AxisStatus"), Some(0x09));
+        assert_eq!(find("BukumData"), Some(0x15));
+        assert_eq!(find("ParSettings"), Some(0x63));
+        assert_eq!(find("Settings"), Some(0xDF));
+        assert_eq!(find("Selections"), Some(0xD1));
+        assert_eq!(find("StartEN_psw"), Some(0x8E));
+        assert_eq!(find("ToplamBoruBoyu"), Some(0xE8));
+        assert_eq!(find("CarpmaDurum"), Some(0xBB));
+        assert_eq!(find("gun"), Some(0x1F));
+        assert_eq!(find("ay"), Some(0x115));
+        assert_eq!(find("bugun"), Some(0x3E));
+        assert_eq!(find("ParSelections"), Some(0x18));
+        assert_eq!(find("yil"), None);
+    }
+
+    #[test]
+    fn build_db_sizes_and_overrides() {
+        let db = build_db((32, 5));
+        assert_eq!(db.arrays[TAG_AXIS_STATUS].len(), 800);
+        assert_eq!(db.arrays[TAG_PAR_SETTINGS].len(), 1600);
+        assert_eq!(db.arrays[TAG_SETTINGS].len(), 3200);
+        assert_eq!(db.arrays[TAG_BUKUM_DATA].len(), 8000);
+        assert_eq!(db.arrays[TAG_MANUAL_SETTINGS].len(), 32 * 5 * 8);
+        assert_eq!(db.dims[TAG_BUKUM_DATA], (50, 20));
+
+        let first =
+            |name: &str| -> f64 { f64::from_le_bytes(db.arrays[name][0..8].try_into().unwrap()) };
+        assert_eq!(first(TAG_AXIS_STATUS), 2800.001008893298);
+        assert_eq!(first(TAG_PAR_SETTINGS), 749.0);
+        assert_eq!(first(TAG_SETTINGS), 411.95);
+        assert_eq!(first(TAG_BUKUM_DATA), 1.0);
+        assert_eq!(first(TAG_MANUAL_SETTINGS), 130.0);
+        // Формула для остальных элементов.
+        assert_eq!(
+            f64::from_le_bytes(db.arrays[TAG_AXIS_STATUS][8..16].try_into().unwrap()),
+            1.125
+        );
+
+        assert_eq!(db.scalars.len(), 17); // 14 скаляров + 3 BOOL[32]
+        assert!(matches!(
+            db.scalars[TAG_SELECTIONS],
+            Scalar::Bool32(0x0080_02AE)
+        ));
+    }
+
+    #[test]
+    fn cip_read_reply_layout() {
+        let reply = cip_read_reply(DT_LREAL, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&reply[0..4], &[0xCC, 0x00, 0x00, 0x00]);
+        assert_eq!(&reply[4..6], &DT_LREAL.to_le_bytes());
+        assert_eq!(reply.len(), 14);
+    }
+}

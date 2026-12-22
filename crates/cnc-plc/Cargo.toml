@@ -1,0 +1,20 @@
+[package]
+name = "cnc-plc"
+description = "READ-ONLY EtherNet/IP/CIP клиент Omron NX102-1200 + локальный mock-plc (TASK1 omron3h)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+
+[[bin]]
+name = "mock-plc"
+path = "src/bin/mock-plc.rs"
+
+[[bin]]
+name = "cnc-plc-check"
+path = "src/bin/cnc-plc-check.rs"
