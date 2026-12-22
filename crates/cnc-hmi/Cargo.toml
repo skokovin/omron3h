@@ -1,0 +1,22 @@
+[package]
+name = "cnc-hmi"
+description = "HMI станка CANSA 217 CNC32R3_5x: порт основного окна FormMain (VB.NET) на Rust"
+version = "0.1.0"
+# Override: workspace omron3h — edition 2021, крейт cnc-hmi — edition 2024 (решение PLAN.md §2).
+edition = "2024"
+
+[lib]
+name = "cnc_hmi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cnc-hmi"
+path = "src/main.rs"
+
+[dependencies]
+# Кодеры jpeg/bmp для assets интерфейса (в default-фичах Bevy их нет).
+bevy = { version = "0.20.1", features = ["jpeg", "bmp"] }
+# Строкая пин-версия проверенного стека (ftd): 0.43.1, а не 0.43.2 (TASK6).
+bevy_egui = "=0.43.1"
+# anyhow — только для бинарника (src/main.rs): обёртка запуска приложения (правило AGENTS.md п.7).
+anyhow = "1"
