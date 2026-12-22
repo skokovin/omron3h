@@ -16,15 +16,22 @@
 //! - `--addr <ip:port>` — реальный ПЛК;
 //! - без флагов — попытка подключения к configured-адресу по умолчанию
 //!   (`PlcConfig::default`, NX102 `192.168.250.1:44818`).
+//! - `--field-write` — разрешить write-path (TASK16). Дефолтный запуск —
+//!   **read-only**: приложение только мониторит (чтение + анимация); записи
+//!   в ПЛК (кнопки экрана Otomatik, загрузка рецепта) невозможны — гейт
+//!   [`cnc_hmi::write_path::write_gate`] отказывает с `"WRITE_DISABLED"`.
+//!   С `--field-write` каждая запись — по-прежнему только через модальное
+//!   подтверждение (TASK15).
 //!
 //! Безопасность: поллер строго READ-ONLY (`PlcConfig::read_only = true`).
 //!
-//! Write-path (TASK15): запись кнопок экрана Otomatik (сервис CIP `0x4D`) —
-//! только при `PlcStatus::Connected`, через модальное подтверждение, с
-//! read-back и откатом UI-состояния при ошибке ([`cnc_hmi::write_path`]);
-//! соединение write-path — отдельное (поллер не меняется). Полевой журнал:
-//! `--field-log [path]` (дефолт `field_log.txt` рядом с исполняемым файлом) —
-//! все операции связи/подтверждения/записи/read-back/откаты с ротацией.
+//! Write-path (TASK15/16): запись кнопок экрана Otomatik (сервис CIP `0x4D`) —
+//! только при `PlcStatus::Connected` И `--field-write`, через модальное
+//! подтверждение, с read-back и откатом UI-состояния при ошибке
+//! ([`cnc_hmi::write_path`]); соединение write-path — отдельное (поллер не
+//! меняется). Полевой журнал: `--field-log [path]` (дефолт `field_log.txt`
+//! рядом с исполняемым файлом) — все операции связи/подтверждения/записи/
+//! read-back/откаты с ротацией.
 //!
 //! 3D-превью трубы (TASK14): `Camera3d` + `DirectionalLight` в общей сцене;
 //! меш строится из программы гибки (`cnc_hmi::pipe_preview` →
@@ -86,7 +93,7 @@ enum PlcTarget {
     Plc(Option<String>),
 }
 
-/// Разобранные параметры CLI (TASK13/15/17).
+/// Разобранные параметры CLI (TASK13/15/16/17).
 #[derive(Debug)]
 struct CliOptions {
     /// Цель подключения ПЛК.
@@ -98,6 +105,18 @@ struct CliOptions {
     /// `--legacy-selections`: запись `Selections` все-True (старое поведение
     /// VB-бага Trim); по умолчанию — честно из файла.
     legacy_selections: bool,
+    /// `--field-write` (TASK16): разрешить write-path. Дефолт `false` —
+    /// запуск read-only (только мониторинг; записи в ПЛК невозможны).
+    field_write: bool,
+}
+
+/// Результат разбора CLI: справка (`-h`/`--help`) или опции.
+#[derive(Debug)]
+enum ParsedCli {
+    /// Запрошена справка (`usage()` + выход — в [`parse_args`]).
+    Help,
+    /// Опции запуска.
+    Options(CliOptions),
 }
 
 /// Каталог рецептов по умолчанию (HMI-ПК станка; RECIPE_LOAD_FLOW §11).
@@ -106,11 +125,14 @@ const DEFAULT_RECIPE_DIR: &str = r"C:\Rolling\Recipe";
 fn usage() {
     println!("cnc-hmi — HMI станка CANSA 217 CNC32R3_5x (TASK13: live-источник Otomatik)");
     println!(
-        "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]] [--recipe-dir <path>] [--legacy-selections]"
+        "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]] [--recipe-dir <path>] [--legacy-selections] [--field-write]"
     );
     println!("  --mock [<addr>]  in-process MockPlc (dynamic) на loopback;");
     println!("                   с адресом — подключение к внешнему mock-plc");
     println!("  --addr <addr>    реальный ПЛК (ip:port)");
+    println!("  --field-write    РАЗРЕШИТЬ записи в ПЛК (write-path);");
+    println!("                   дефолт — READ-ONLY (мониторинг; каждая запись");
+    println!("                   с этим флагом — только через подтверждение)");
     println!("  --field-log [<path>]");
     println!("                   полевой журнал (TASK15): все операции связи/");
     println!("                   записи/read-back; без пути — field_log.txt рядом");
@@ -128,12 +150,47 @@ fn usage() {
 
 /// Разбор аргументов CLI (anyhow — бинарь, правило 7 `AGENTS.md`).
 fn parse_args() -> anyhow::Result<CliOptions> {
-    let mut args = std::env::args().skip(1);
+    match parse_args_from(std::env::args().skip(1))? {
+        ParsedCli::Help => {
+            usage();
+            std::process::exit(0);
+        }
+        ParsedCli::Options(options) => Ok(options),
+    }
+}
+
+/// Разбор аргументов из итератора (юнит-тестируем без `std::env::args`).
+///
+/// Аргументы копируются в `Vec` и обходятся индексом: «value-подобный»
+/// следующий аргумент берется ТОЛЬКО если он не начинается с «-» — иначе
+/// флаг-без-значения (`--mock`, `--field-log`) НЕ проглатывает следующий
+/// флаг (latent-баг исходного парсера: `args.next()` извлекал значение из
+/// итератора безусловно; найден тестом TASK16 `--mock --field-write`).
+fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<ParsedCli> {
+    let args: Vec<String> = args.collect();
+    let mut i = 0usize;
+    // Следующий аргумент как значение (не начинается с «-»); иначе None.
+    // Макрос (не замыкание): тело раскрывается в месте вызова, без
+    // постоянного мутабельного borrow на `i`.
+    macro_rules! take_value {
+        () => {
+            match args.get(i) {
+                Some(next) if !next.starts_with('-') => {
+                    i += 1;
+                    Some(next.clone())
+                }
+                _ => None,
+            }
+        };
+    }
     let mut target: Option<PlcTarget> = None;
     let mut field_log: Option<PathBuf> = None;
     let mut recipe_dir: Option<PathBuf> = None;
     let mut legacy_selections = false;
-    while let Some(arg) = args.next() {
+    let mut field_write = false;
+    while i < args.len() {
+        let arg = args[i].clone();
+        i += 1;
         let slot = |slot: &mut Option<PlcTarget>, value: PlcTarget| -> anyhow::Result<()> {
             if slot.is_some() {
                 anyhow::bail!("цель подключения уже задана (одна из --mock/--addr)");
@@ -145,11 +202,9 @@ fn parse_args() -> anyhow::Result<CliOptions> {
             "--mock" => {
                 // `--mock [<addr:port>]`: адрес — следующий аргумент, если он
                 // не начинается с «-» (иначе — in-process MockPlc).
-                match args.next() {
-                    Some(next) if !next.starts_with('-') => {
-                        slot(&mut target, PlcTarget::ExternalMock(next))?
-                    }
-                    _ => slot(&mut target, PlcTarget::InProcessMock)?,
+                match take_value!() {
+                    Some(addr) => slot(&mut target, PlcTarget::ExternalMock(addr))?,
+                    None => slot(&mut target, PlcTarget::InProcessMock)?,
                 }
             }
             other if other.starts_with("--mock=") => {
@@ -157,27 +212,42 @@ fn parse_args() -> anyhow::Result<CliOptions> {
                 slot(&mut target, PlcTarget::ExternalMock(addr))?;
             }
             "--addr" => {
-                let addr = anyhow::Context::context(args.next(), "--addr требует ip:port")?;
+                let addr = match args.get(i) {
+                    Some(addr) => {
+                        i += 1;
+                        addr.clone()
+                    }
+                    None => anyhow::bail!("--addr требует ip:port"),
+                };
                 slot(&mut target, PlcTarget::Plc(Some(addr)))?;
             }
             other if other.starts_with("--addr=") => {
                 let addr = other["--addr=".len()..].to_owned();
                 slot(&mut target, PlcTarget::Plc(Some(addr)))?;
             }
+            // `--field-write` (TASK16): разрешить write-path; дефолт —
+            // read-only (записи в ПЛК запрещены).
+            "--field-write" => {
+                field_write = true;
+            }
             // `--field-log [<path>]`: путь — следующий аргумент, если он не
             // начинается с «-» (иначе — дефолт рядом с исполняемым файлом).
-            "--field-log" => match args.next() {
-                Some(next) if !next.starts_with('-') => {
-                    field_log = Some(PathBuf::from(next));
-                }
-                _ => field_log = Some(FieldLog::default_path()),
+            "--field-log" => match take_value!() {
+                Some(path) => field_log = Some(PathBuf::from(path)),
+                None => field_log = Some(FieldLog::default_path()),
             },
             other if other.starts_with("--field-log=") => {
                 field_log = Some(PathBuf::from(other["--field-log=".len()..].to_owned()));
             }
             // `--recipe-dir <path>` (TASK17): каталог рецептов экрана Reçete.
             "--recipe-dir" => {
-                let dir = anyhow::Context::context(args.next(), "--recipe-dir требует путь")?;
+                let dir = match args.get(i) {
+                    Some(dir) => {
+                        i += 1;
+                        dir.clone()
+                    }
+                    None => anyhow::bail!("--recipe-dir требует путь"),
+                };
                 recipe_dir = Some(PathBuf::from(dir));
             }
             other if other.starts_with("--recipe-dir=") => {
@@ -187,19 +257,17 @@ fn parse_args() -> anyhow::Result<CliOptions> {
             "--legacy-selections" => {
                 legacy_selections = true;
             }
-            "-h" | "--help" => {
-                usage();
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(ParsedCli::Help),
             other => anyhow::bail!("неизвестный аргумент: {other}"),
         }
     }
-    Ok(CliOptions {
+    Ok(ParsedCli::Options(CliOptions {
         target: target.unwrap_or(PlcTarget::Plc(None)),
         field_log,
         recipe_dir,
         legacy_selections,
-    })
+        field_write,
+    }))
 }
 
 /// Разбор «ip:port» (TASK13: `--mock <addr>` / `--addr <ip:port>`).
@@ -446,6 +514,25 @@ fn main() -> anyhow::Result<()> {
     if let Some(log) = &field_log {
         println!("[App] полевой журнал: {}", log.path().display());
         log.log(FieldOp::Info, "APP", "start", "OK", None);
+        // Режим запуска (TASK16): read-only — дефолт; --field-write — записи.
+        log.log(
+            FieldOp::Info,
+            "APP",
+            "mode",
+            if cli.field_write {
+                "WRITE_ENABLED"
+            } else {
+                "READ_ONLY"
+            },
+            None,
+        );
+    }
+    if cli.field_write {
+        println!("[App] --field-write: write-path включён (каждая запись — через подтверждение)");
+    } else {
+        println!(
+            "[App] режим READ-ONLY (дефолт): записи в ПЛК запрещены; --field-write включает write-path"
+        );
     }
 
     // Экран Reçete (TASK17): каталог рецептов (`--recipe-dir`; дефолт —
@@ -466,7 +553,11 @@ fn main() -> anyhow::Result<()> {
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.08, 0.08, 0.1)))
         .insert_resource(source)
-        .insert_resource(WriteUi::new(write_config, field_log))
+        .insert_resource(WriteUi::with_write_enabled(
+            write_config,
+            field_log,
+            cli.field_write,
+        ))
         .add_plugins(
             DefaultPlugins
                 .set(WindowPlugin {
@@ -485,13 +576,15 @@ fn main() -> anyhow::Result<()> {
                     ..default()
                 })
                 .set(AssetPlugin {
-                    // Корень assets — каталог крейта (абсолютный путь на этапе
-                    // компиляции): относительные пути вида "assets/..." резолвятся
+                    // Корень assets (TASK16): каталог исполняемого файла, если
+                    // рядом лежит `assets/` (полевой бандл `cnc-hmi-field`:
+                    // exe + assets в одной папке), иначе каталог крейта
+                    // (absolute-путь на этапе компиляции; запуск с места
+                    // сборки). Относительные пути вида "assets/..." резолвятся
                     // из него при любом способе запуска. Bevy 0.20 по умолчанию
                     // forbids абсолютные пути в load(), но каталоги file_path —
-                    // approved. Для релокации/Windows (PLAN.md TASK17) стратегию
-                    // пересмотреть (см. README).
-                    file_path: layout::crate_dir().display().to_string(),
+                    // approved.
+                    file_path: layout::asset_root().display().to_string(),
                     ..default()
                 }),
         )
@@ -509,4 +602,131 @@ fn main() -> anyhow::Result<()> {
     // app.run() завершился — poller (ресурс) остановлен по Drop, гасим mock.
     drop(mock);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Юнит-тесты парсера CLI (TASK16, шаг 4: read-only по умолчанию, --field-write)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Разобрать аргументы в опции (паника, если справка или ошибка).
+    fn opts(args: &[&str]) -> CliOptions {
+        match parse_args_from(args.iter().map(|arg| (*arg).to_owned())) {
+            Ok(ParsedCli::Options(options)) => options,
+            Ok(ParsedCli::Help) => panic!("ожидались опции, получена справка"),
+            Err(err) => panic!("ошибка разбора {args:?}: {err}"),
+        }
+    }
+
+    #[test]
+    fn default_is_read_only_and_default_plc_target() {
+        // TASK16: дефолтный запуск — read-only (write-path НЕ активен).
+        let cli = opts(&[]);
+        assert!(!cli.field_write, "дефолт запуска — read-only");
+        // Без флагов цель — configured-адрес по умолчанию (NX102).
+        assert_eq!(cli.target, PlcTarget::Plc(None));
+        assert!(cli.field_log.is_none());
+        assert!(cli.recipe_dir.is_none());
+        assert!(!cli.legacy_selections);
+    }
+
+    #[test]
+    fn field_write_enables_write_path() {
+        // --field-write — единственное условие включения write-path.
+        assert!(opts(&["--field-write"]).field_write);
+        // В комбинации с остальными флагами.
+        let cli = opts(&["--mock", "--field-write", "--field-log"]);
+        assert!(cli.field_write);
+        assert!(matches!(cli.target, PlcTarget::InProcessMock));
+        assert!(cli.field_log.is_some());
+    }
+
+    #[test]
+    fn mock_target_forms() {
+        assert!(matches!(opts(&["--mock"]).target, PlcTarget::InProcessMock));
+        assert!(matches!(
+            opts(&["--mock", "192.168.1.10:14481"]).target,
+            PlcTarget::ExternalMock(addr) if addr == "192.168.1.10:14481"
+        ));
+        assert!(matches!(
+            opts(&["--mock=10.0.0.5:1"]).target,
+            PlcTarget::ExternalMock(addr) if addr == "10.0.0.5:1"
+        ));
+    }
+
+    #[test]
+    fn addr_target_forms() {
+        assert!(matches!(
+            opts(&["--addr", "192.168.250.1:44818"]).target,
+            PlcTarget::Plc(Some(addr)) if addr == "192.168.250.1:44818"
+        ));
+        assert!(matches!(
+            opts(&["--addr=1.2.3.4:1"]).target,
+            PlcTarget::Plc(Some(addr)) if addr == "1.2.3.4:1"
+        ));
+    }
+
+    #[test]
+    fn field_log_forms() {
+        // Без пути — дефолт field_log.txt рядом с исполняемым файлом.
+        let cli = opts(&["--field-log"]);
+        assert_eq!(cli.field_log, Some(FieldLog::default_path()));
+        // С путём отдельным аргументом и через «=».
+        let cli = opts(&["--field-log", "/tmp/x/field_log.txt"]);
+        assert_eq!(cli.field_log, Some(PathBuf::from("/tmp/x/field_log.txt")));
+        let cli = opts(&["--field-log=/tmp/y/l.txt"]);
+        assert_eq!(cli.field_log, Some(PathBuf::from("/tmp/y/l.txt")));
+    }
+
+    #[test]
+    fn recipe_dir_and_legacy_selections_forms() {
+        let cli = opts(&["--recipe-dir", "/r", "--legacy-selections"]);
+        assert_eq!(cli.recipe_dir, Some(PathBuf::from("/r")));
+        assert!(cli.legacy_selections);
+        let cli = opts(&["--recipe-dir=/r2"]);
+        assert_eq!(cli.recipe_dir, Some(PathBuf::from("/r2")));
+        assert!(!cli.legacy_selections);
+    }
+
+    #[test]
+    fn flag_without_value_does_not_swallow_next_flag() {
+        // Регрессия latent-бага парсера (TASK16): `--mock`/`--field-log`
+        // без значения НЕ проглатывают следующий флаг.
+        let cli = opts(&["--mock", "--field-write", "--field-log"]);
+        assert!(matches!(cli.target, PlcTarget::InProcessMock));
+        assert!(cli.field_write);
+        assert!(cli.field_log.is_some());
+        let cli = opts(&["--field-log", "--legacy-selections"]);
+        assert_eq!(cli.field_log, Some(FieldLog::default_path()));
+        assert!(cli.legacy_selections);
+    }
+
+    #[test]
+    fn help_and_error_cases() {
+        // Справка — без разбора опций (exit в parse_args не доходит до тестов).
+        for flag in ["-h", "--help"] {
+            let parsed = parse_args_from([flag.to_owned()].into_iter()).expect("help ok");
+            assert!(matches!(parsed, ParsedCli::Help), "{flag}");
+        }
+        // Неизвестный аргумент.
+        assert!(parse_args_from(["--nope".to_owned()].into_iter()).is_err());
+        // Флаг без значения.
+        assert!(parse_args_from(["--addr".to_owned()].into_iter()).is_err());
+        assert!(parse_args_from(["--recipe-dir".to_owned()].into_iter()).is_err());
+        // Две цели подключения.
+        assert!(
+            parse_args_from(
+                [
+                    "--mock".to_owned(),
+                    "--addr".to_owned(),
+                    "1.2.3.4:1".to_owned()
+                ]
+                .into_iter()
+            )
+            .is_err()
+        );
+    }
 }

@@ -45,7 +45,7 @@ use cnc_plc::tags::{PlcSnapshot, PlcStatus, RttStats};
 use crate::layout::LayoutRect;
 use crate::write_path::{
     FieldOp, WriteUi, button_write_for, capture_snapshot, execute_button_write, restore_snapshot,
-    write_allowed,
+    write_allowed, write_gate,
 };
 
 // ---------------------------------------------------------------------------
@@ -1051,39 +1051,59 @@ pub fn draw_otomatik_screen(
                     "[Otomatik] Нажата кнопка «{}» ({}), active={} — write-path нет (статический источник)",
                     spec.label, spec.tag, active
                 ),
-                Some(wui) if connected => {
-                    // Запрос подтверждения (модал рисуется ниже).
-                    wui.confirmation.request(write);
-                    if let Some(log) = &wui.log {
-                        log.log(
-                            FieldOp::Info,
-                            write.tag(),
-                            &write.describe(),
-                            "REQUESTED",
-                            None,
-                        );
-                    }
-                    println!(
-                        "[Otomatik] Кнопка «{}»: запрошено подтверждение записи {}",
-                        spec.label,
-                        write.describe()
-                    );
-                }
                 Some(wui) => {
-                    // Предохранитель: связи нет — запись отклонена.
-                    if let Some(log) = &wui.log {
-                        log.log(
-                            FieldOp::Reject,
-                            write.tag(),
-                            &write.describe(),
-                            "NOT_CONNECTED",
-                            None,
-                        );
+                    // Гейт TASK16: запись только при Connected И включённом
+                    // write-path (`--field-write`); дефолт — read-only.
+                    match write_gate(wui.write_enabled, connected) {
+                        None => {
+                            // Запрос подтверждения (модал рисуется ниже).
+                            wui.confirmation.request(write);
+                            if let Some(log) = &wui.log {
+                                log.log(
+                                    FieldOp::Info,
+                                    write.tag(),
+                                    &write.describe(),
+                                    "REQUESTED",
+                                    None,
+                                );
+                            }
+                            println!(
+                                "[Otomatik] Кнопка «{}»: запрошено подтверждение записи {}",
+                                spec.label,
+                                write.describe()
+                            );
+                        }
+                        Some(reason) => {
+                            // Отказ: причины — нет связи (TASK15) или
+                            // read-only-дефолт без --field-write (TASK16).
+                            let (result, message) = match reason {
+                                "NOT_CONNECTED" => (
+                                    "NOT_CONNECTED",
+                                    format!(
+                                        "[Otomatik] Кнопка «{}»: запись ОТКЛОНЕНА — ПЛК не подключён",
+                                        spec.label
+                                    ),
+                                ),
+                                _ => (
+                                    "WRITE_DISABLED",
+                                    format!(
+                                        "[Otomatik] Кнопка «{}»: запись ОТКЛОНЕНА — read-only (--field-write не задан)",
+                                        spec.label
+                                    ),
+                                ),
+                            };
+                            if let Some(log) = &wui.log {
+                                log.log(
+                                    FieldOp::Reject,
+                                    write.tag(),
+                                    &write.describe(),
+                                    result,
+                                    None,
+                                );
+                            }
+                            println!("{message}");
+                        }
                     }
-                    println!(
-                        "[Otomatik] Кнопка «{}»: запись ОТКЛОНЕНА — ПЛК не подключён",
-                        spec.label
-                    );
                 }
             }
         }

@@ -81,8 +81,151 @@ Log + Итог; коммит «TASK16: полевая поставка — сб�
 
 ## Log
 
-(заполняет исполнитель)
+### 2026-12-22 — старт (инструкция пользователя: кросс-сборка по образцу omron_test)
+
+Пользователь: «Агент TASK16 у него валится кросс-сборка. посмотри пример и
+тесты кросскомпиляции здесь /home/user1/rustprojects/omron_test сделай так
+же. остальное продолжай.» Образец: `omron_test/build_win.sh` (TASK3) —
+`RUSTFLAGS="-C target-feature=+crt-static -C target-cpu=x86-64" cargo xwin
+build --release --target x86_64-pc-windows-msvc` + проверка DLL через
+objdump + dist/. Проверено оркестратором: cargo-xwin 0.25.0 установлен,
+targets msvc/gnu стоят, кэш MSVC SDK в `~/.cache/cargo-xwin` (1.2 GB).
+omron_test — READ-ONLY (только образец).
+
+### 2026-12-22 — шаг 1: кросс-сборка (СПАЙК УСПЕШЕН, fallback не понадобился)
+
+- Создан `build_win.sh` (chmod +x, `bash -n` OK): рецепт дословно из
+  образца omron_test + `-p cnc-hmi` (бинарь HMI); dist/ = exe + `assets/`
+  (шрифт зашит в бинарь через `include_bytes!` — отдельно не бандлится);
+  проверка импортов через llvm-objdump; dist/ добавлен в `.gitignore`.
+- Прогон 1: все ~400 крейтов (bevy 0.20.1 + wgpu + winit + bevy_egui
+  0.43.1 + нативные зависимости) скомпилировались под MSVC БЕЗ ошибок —
+  упал только мой код cnc-hmi (лишний аргумент в `FieldLog::log`, отсутствие
+  `mut args`) — исправлено. Специальных линкер-флагов/фич-хаков для bevy НЕ
+  понадобилось (rиск «bevy валится» не реализовался).
+- Прогон 2: EXIT 0 — `cnc-hmi.exe` (release, ~100 MB). `llvm-objdump -p`:
+  импорты ТОЛЬКО системные DLL Windows (kernel32, ws2_32, user32, ntdll,
+  gdi32, dxgi, ole32, uxtheme, ...); **нет** libgcc/libstdc++ (MinGW) и
+  **нет** VCRUNTIME140.dll/MSVCP140.dll — статический CRT подтверждён.
+  Прогон 3 (после финальных правок кода): EXIT 0, тот же список DLL.
+- Шум линковки LNK4099 (`libcmt.amd64.pdb`/`libvcruntime.amd64.pdb` не
+  найдены) — безвреден: это PDB-символы статической библиотеки MSVC, на
+  работоспособность exe не влияют (эквивалентный результат получен в
+  omron_test TASK3).
+- Реальный бандл: `./scripts/field_bundle.sh` → `dist/cnc-hmi-field.zip`
+  (exe 100 MB + assets + README + чек-лист + пустой field_log.txt; 31.9 MB
+  архив).
+
+### 2026-12-22 — решение: корень assets относительно exe
+
+`AssetPlugin::file_path` был жёстко `CARGO_MANIFEST_DIR` (Linux-путь машины
+сборки) — на Windows exe не нашёл бы assets. Добавлен `layout::asset_root()`:
+приоритет — каталог исполняемого файла, если рядом лежит `assets/` (бандл
+`cnc-hmi-field`: exe + assets в одной папке), иначе каталог крейта (запуск
+с места сборки). Это то самое «стратегию пересмотреть для релокации» из
+заметки TASK17. Тест `asset_root_falls_back_to_crate_dir_without_bundled_assets`.
+
+### 2026-12-22 — шаг 2: read-only по умолчанию, `--field-write`
+
+- `--field-write` в CLI (usage + парсер + документация). Дефолт — read-only.
+- `WriteUi.write_enabled` (дефолт `false`; конструктор
+  `WriteUi::with_write_enabled`); чистый гейт
+  `write_gate(write_enabled, connected) -> Option<&'static str>`
+  (`"NOT_CONNECTED"` / `"WRITE_DISABLED"`).
+- Гейт применён К ОБЕИМ write-путям: кнопки нижней панели экрана Otomatik
+  (отказ логируется в журнал как REJECT с причиной) и кнопка «Makineye
+  Yükle» экрана Reçete (неактивна + подсказка «read-only: запись в ПЛК
+  запрещена»). Решение: загрузка рецепта — тоже запись в ПЛК, поэтому
+  gated тем же флагом (протокол говорит «write-path», TASK15+17 вместе).
+- Режим пишется в полевой журнал при старте: `INFO | APP | mode |
+  READ_ONLY|WRITE_ENABLED`.
+- `parse_args` отрефакторен для тестов: `parse_args_from(impl Iterator)` +
+  `ParsedCli::{Help, Options}` (справка больше не вызывает `exit` внутри
+  тестируемого кода).
+- **Латентный баг парсера, найденный тестом**: старый парсер у `--mock`/
+  `--field-log` безусловно делал `args.next()` — флаг без значения ПРОГЛАТЫВАЛ
+  следующий аргумент, если тот был другим флагом (`--mock --field-write` →
+  `--field-write` терялся). Починено: обход по индексам + peek
+  (`take_value!` макрос — значение берётся только если не начинается с «-»).
+  Регрессия: `flag_without_value_does_not_swallow_next_flag`.
+
+### 2026-12-22 — шаг 3: чек-лист и README
+
+- `docs/FIELD_TEST_CHECKLIST.md` — шаги 0-5 (0: окружение/сеть/порт; 1:
+  read-only 30 мин, сверка активной строки с физическим индикатором, проверка
+  отсутствия WRITE в журнале; 2: сравнение с рецептом на диске; 3: запись
+  режима по согласованию; 4: Adim_Bukum + пошаговый прогон одного гиба; 4b:
+  загрузка рецепта на реальном NX102-1200 с гейтом движения и верификацией;
+  5: сбор отчёта) + раздел «Грабли» (отвал связи, ошибка записи, read-back
+  mismatch, падение приложения, пустой журнал, чёрный экран).
+- `docs/FIELD_README.md` → в архиве как `README.md`: состав поставки, все
+  флаги (`--field-write`/`--field-log`/`--mock`/`--addr`/`--recipe-dir`/
+  `--legacy-selections`), режимы, формат строк журнала, что присылать.
+- `docs/BUILD_ON_SITE.md` — fallback-инструкция (нативная сборка на Windows
+  x64 или кросс по рецепту build_win.sh; заметка про DLL/crt-static). В
+  архив попадает ТОЛЬКО в fallback-режиме (exe отсутствует) — решение.
+
+### 2026-12-22 — шаг 4: тесты
+
+- `src/main.rs` (8 тестов парсера): read-only по умолчанию; `--field-write`
+  включает write-path (в т.ч. в комбинации); формы `--mock`/`--mock=addr`/
+  `--addr`/`--addr=addr`/`--field-log [path|=path]`/`--recipe-dir`/
+  `--legacy-selections`; `-h`/`--help`; ошибки (неизвестный аргумент, флаг
+  без значения, две цели); регрессия проглатывания флага.
+- `src/write_path.rs`: `write_gate_read_only_default_and_field_write` —
+  дефолт `write_enabled = false`, гейт отказывает `WRITE_DISABLED` даже при
+  Connected, приоритет `NOT_CONNECTED`.
+- `tests/field_bundle.rs` (2 теста): бандл с exe (exe + assets + README +
+  чек-лист + ПУСТОЙ field_log.txt внутри; field_stage убран) и fallback без
+  exe (BUILD_ON_SITE.md вместо exe). Всё во временном каталоге через `--out`
+  (системные пути не затрагиваются); при отсутствии bash/zip/unzip — скип.
+- Интеграционный «read-only = 0 записей за N кадров» — уже существовал и
+  остаётся валидным (счётчик `MockPlc::write_requests`):
+  `cnc-hmi/tests/otomatik_animation_harness.rs::read_only_live_session_sends_no_write_requests`
+  + `cnc-plc/tests/integration.rs::poller_read_only_session_sends_no_write_requests`.
+  Формат журнала — без изменений от TASK15 (`FieldLog::format_line`, тест
+  `field_log_line_format` зелёный; в README задокументирован).
+
+### 2026-12-22 — гейты
+
+- `cargo test --workspace`: **268 passed / 0 failed** (cnc-hmi: lib 79 +
+  bin 8 + field_bundle 2 + harness 3 + recipe_load_fixture 1 = 93;
+  cnc-model: 79 + 2 + 3 + 4 = 88; cnc-plc: 63 + 1 + 23 = 87).
+- `cargo clippy --all-targets -- -D warnings`: чисто.
+- `cargo fmt --all -- --check`: OK.
+- Дым: `cnc-hmi --help` — справка с `--field-write`; `./build_win.sh` —
+  EXIT 0; `./scripts/field_bundle.sh` — архив собран.
+
+### Принятые решения (открытых вопросов нет)
+
+1. `--field-write` гейтит ОБА write-пути (кнопки Otomatik + загрузка
+   рецепта) — загрузка рецепта есть запись в ПЛК.
+2. Корень assets: exe-каталог с `assets/` имеет приоритет, иначе каталог
+   крейта.
+3. Парсер переписан на обход по индексам (исправлен латентный баг
+   проглатывания следующих аргументов).
+4. `BUILD_ON_SITE.md` живёт в репозитории всегда, но в архив попадает
+   только fallback-режиме.
+5. Шрифты в бандл не кладутся (зашиты через `include_bytes!`).
+6. ОС/разрядность HMI-ПК уточняется тестировщиком на шаге 0 чек-листа
+   (exe собран под Windows x64 — ожидание из протокола TASK16).
+7. Принимает ли реальный NX102 чанковую запись `0x4D + 80 03` — проверяется
+   шагом 4b в поле (fallback на поэлементную запись уже реализован в TASK17).
 
 ## Итог
 
-(заполняет исполнитель)
+TASK16 закрыт полностью, fallback-инструкция не понадобилась (кросс-сборка
+успешна по образцу omron_test):
+
+- [x] spike кросс-сборки зафиксирован: `build_win.sh` (cargo xwin +
+      crt-static + target-cpu=x86-64), `cnc-hmi.exe` собран, статический
+      CRT подтверждён списком DLL (без MinGW/VCRUNTIME140);
+- [x] read-only по умолчанию; `--field-write`/`--mock`/`--field-log`/
+      `--addr`/`--recipe-dir`/`--legacy-selections` работают и
+      задокументированы (README архива);
+- [x] чек-лист готов (`docs/FIELD_TEST_CHECKLIST.md`, шаги 0-5 + 4b +
+      грабли); журнал-формат согласован с TASK15 (без изменений);
+- [x] тесты Шага 4 зелёные (11 новых: парсер 8 + гейт 1 + бандл 2);
+      гейты: 268/268 тестов, clippy чисто, fmt OK;
+- [x] протокол заполнен; бандл `dist/cnc-hmi-field.zip` собран; коммит без
+      push.

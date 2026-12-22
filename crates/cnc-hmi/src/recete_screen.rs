@@ -35,7 +35,7 @@ use crate::otomatik_screen::{
 };
 use crate::recipe_list::{RecipeListScan, RecipeStatus, load_selected_recipe, scan_recipe_dir};
 use crate::recipe_load::{LoadResult, SelectionsMode, execute_recipe_load, son_row};
-use crate::write_path::{FieldOp, WriteUi, write_allowed};
+use crate::write_path::{FieldOp, WriteUi, write_allowed, write_gate};
 
 // ---------------------------------------------------------------------------
 // Разметка экрана (киоск 1024×729; панели как на экране Otomatik)
@@ -702,7 +702,10 @@ pub fn draw_recete_screen(
     }
 
     // --- Нижняя панель: загрузка + статус -----------------------------------
-    let load_enabled = load_button_enabled(state.selection(), connected);
+    // TASK16: загрузка рецепта в ПЛК — часть write-path: доступна только при
+    // явном `--field-write` (дефолт запуска — read-only).
+    let gate = write_gate(write_ui.write_enabled, connected);
+    let load_enabled = load_button_enabled(state.selection(), connected) && gate.is_none();
     if panel_button(ui, LOAD_BUTTON, LOAD_BUTTON_LABEL, load_enabled)
         && load_enabled
         && state.pending().is_none()
@@ -736,6 +739,19 @@ pub fn draw_recete_screen(
         TEXT,
         state.status(),
     );
+    // TASK16: в read-only-режиме при выбранном рецепте и связи — объясняем,
+    // почему кнопка «Makineye Yükle» неактивна.
+    if gate == Some("WRITE_DISABLED") && state.selection().is_some() && connected {
+        draw_text(
+            ui,
+            LOAD_BUTTON.right() + 20.0,
+            LOAD_BUTTON.center().1 - 18.0,
+            egui::Align2::LEFT_CENTER,
+            11.0,
+            TEXT_DIM,
+            "read-only: запись в ПЛК запрещена (--field-write не задан)",
+        );
+    }
 
     // --- Модальное подтверждение загрузки (TASK17 §11.1 п.5) ----------------
     let mut confirmed = false;

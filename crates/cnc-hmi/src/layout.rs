@@ -40,15 +40,31 @@ pub const BACKGROUND_ASSET: &str = "assets/cansa_main_1366x768.jpg";
 /// `agents/TASK6/flag_tr_button19.bmp`, извлечён из FormMain.resx).
 pub const FLAG_ASSET: &str = "assets/flag_tr_button19.bmp";
 
-/// Каталог крейта (прошивается на этапе компиляции): корень assets
-/// (`AssetPlugin::file_path` в main.rs) и база для проверок до запуска.
+/// Каталог крейта (прошивается на этапе компиляции): база для проверок до
+/// запуска и fallback-корень assets при запуске с места сборки.
 pub fn crate_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
-/// Абсолютный путь к asset внутри крейта (для проверок до запуска и тестов).
+/// Корень assets (TASK16, полевая поставка): приоритет — каталог исполняемого
+/// файла, если рядом с ним лежит подкаталог `assets/` (бандл `cnc-hmi-field`:
+/// `cnc-hmi.exe` + `assets/` в одной папке — иначе `CARGO_MANIFEST_DIR`
+/// указывал бы на Linux-путь машины сборки). Иначе — каталог крейта (запуск
+/// с места сборки, отладка).
+#[must_use]
+pub fn asset_root() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join(BACKGROUND_ASSET).is_file()
+    {
+        return dir.to_path_buf();
+    }
+    crate_dir()
+}
+
+/// Абсолютный путь к asset внутри корня assets (для проверок до запуска и тестов).
 pub fn asset_file_path(relative: &str) -> std::path::PathBuf {
-    crate_dir().join(relative)
+    asset_root().join(relative)
 }
 
 /// Прямоугольник виджета в координатах клиентской области (пиксели).
@@ -390,6 +406,20 @@ mod tests {
         // Шильдик должен попадать в клиентскую область.
         assert!(MODEL_LABEL_POS.0 + MODEL_LABEL_SIZE.0 <= WINDOW_WIDTH);
         assert!(MODEL_LABEL_POS.1 + MODEL_LABEL_SIZE.0 <= WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn asset_root_falls_back_to_crate_dir_without_bundled_assets() {
+        // Тестовый исполняемый файл лежит в target/<profile>/deps — каталога
+        // assets рядом с ним нет, значит asset_root() = каталог крейта.
+        assert_eq!(asset_root(), crate_dir());
+        for relative in [BACKGROUND_ASSET, FLAG_ASSET] {
+            assert!(
+                asset_root().join(relative).is_file(),
+                "нет asset в корне: {}",
+                asset_root().join(relative).display()
+            );
+        }
     }
 
     #[test]

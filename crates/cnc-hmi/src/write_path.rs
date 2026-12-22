@@ -141,6 +141,23 @@ pub fn write_allowed(status: &PlcStatus) -> bool {
     matches!(status, PlcStatus::Connected { .. })
 }
 
+/// Гейт write-path (TASK16, безопасность по умолчанию): запись разрешена
+/// ТОЛЬКО при двух условиях — связь `Connected` И write-path явно включён
+/// (`--field-write`; дефолт запуска — read-only). Возвращает `None`, если
+/// запись разрешена; иначе — причину отказа для полевого журнала/статуса UI:
+/// - `"NOT_CONNECTED"` — ПЛК не в состоянии `Connected` (предохранитель TASK15);
+/// - `"WRITE_DISABLED"` — связь есть, но `--field-write` не задан (TASK16).
+#[must_use]
+pub fn write_gate(write_enabled: bool, connected: bool) -> Option<&'static str> {
+    if !connected {
+        Some("NOT_CONNECTED")
+    } else if !write_enabled {
+        Some("WRITE_DISABLED")
+    } else {
+        None
+    }
+}
+
 /// Короткий текст состояния связи (для журнала и сравнения «смена состояния»).
 #[must_use]
 pub fn status_key(status: &PlcStatus) -> String {
@@ -591,6 +608,10 @@ pub struct WriteUi {
     pub config: PlcConfig,
     /// Полевой журнал (если включён `--field-log`).
     pub log: Option<FieldLog>,
+    /// Write-path включён (`--field-write`, TASK16). Дефолт `false` —
+    /// приложение работает read-only: записи в ПЛК невозможны, гейт
+    /// [`write_gate`] отказывает с `"WRITE_DISABLED"`.
+    pub write_enabled: bool,
     /// Последнее зарегистрированное состояние связи (для журнала смен).
     pub last_status_key: Option<String>,
     /// Откат UI-состояния после неудачной записи (до подтверждения ПЛК).
@@ -598,15 +619,31 @@ pub struct WriteUi {
 }
 
 impl WriteUi {
-    /// Новый ресурс (журнал — `None`, если `--field-log` не задан).
+    /// Новый ресурс в режиме READ-ONLY (журнал — `None`, если `--field-log`
+    /// не задан; записи запрещены — `write_enabled = false`, TASK16).
     #[must_use]
     pub fn new(config: PlcConfig, log: Option<FieldLog>) -> Self {
         Self {
             confirmation: ConfirmationState::new(),
             config,
             log,
+            write_enabled: false,
             last_status_key: None,
             rollback: None,
+        }
+    }
+
+    /// Новый ресурс с явным состоянием write-path (TASK16: `write_enabled`
+    /// — из флага `--field-write`; дефолт — read-only).
+    #[must_use]
+    pub fn with_write_enabled(
+        config: PlcConfig,
+        log: Option<FieldLog>,
+        write_enabled: bool,
+    ) -> Self {
+        Self {
+            write_enabled,
+            ..Self::new(config, log)
         }
     }
 
@@ -643,6 +680,26 @@ impl WriteUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_gate_read_only_default_and_field_write() {
+        // TASK16: дефолт — read-only: write_enabled = false, запись
+        // невозможна даже при Established связи.
+        let wui = WriteUi::new(cnc_plc::poller::PlcConfig::default(), None);
+        assert!(!wui.write_enabled, "дефолт запуска — read-only");
+        // Гейт: без --field-write состояние Connected НЕ открывает запись.
+        assert_eq!(write_gate(wui.write_enabled, true), Some("WRITE_DISABLED"));
+        // Нет связи — отказ раньше (предохранитель TASK15 приоритетнее).
+        assert_eq!(write_gate(false, false), Some("NOT_CONNECTED"));
+        assert_eq!(write_gate(true, false), Some("NOT_CONNECTED"));
+        // --field-write + Connected — запись разрешена (дальше по-прежнему
+        // модальное подтверждение, TASK15).
+        assert_eq!(write_gate(true, true), None);
+        // Конструктор с явным флагом.
+        let wui = WriteUi::with_write_enabled(cnc_plc::poller::PlcConfig::default(), None, true);
+        assert!(wui.write_enabled);
+        assert_eq!(write_gate(wui.write_enabled, true), None);
+    }
 
     #[test]
     fn write_allowed_only_when_connected() {
