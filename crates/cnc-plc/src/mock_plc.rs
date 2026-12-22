@@ -24,13 +24,29 @@
 //!     опция [`MockOptions::accept_writes`] (дефолт `false` — поведение
 //!     TASK13 сохранено: mock записи не принимает).
 //!
-//! Приём записей (TASK15, только против mock — реального станка нет):
-//! - `accept_writes = true` — mock принимает поэлементную запись `0x4D`
-//!   (формат PCAP: `4D <path_words> <path> <type u16 LE> <01 00> <value>`,
-//!   типы BOOL/INT/LREAL; ответ `CD 00 00 00`) и хранит записанные значения
-//!   (скаляры `Adim_Bukum`/`AktifAdim`, ячейки 2D-массивов `AxisStatus[9][4]`,
-//!   биты `Selections[0..2]`), эхоируя их при subsequent reads;
-//!   `0x53` (чанковая запись) не принимается никогда — формат не подтверждён;
+//! Приём записей (TASK15/TASK17, только против mock — реального станка нет):
+//! - `accept_writes = true` — mock принимает записи `0x4D`:
+//!   - поэлементную (формат PCAP: `4D <path_words> <path> <type u16 LE>
+//!     <01 00> <value>`, типы BOOL/INT/LREAL; ответ `CD 00 00 00`) и хранит
+//!     записанные значения (скаляры `Adim_Bukum`/`AktifAdim`, ячейки
+//!     2D-массивов `AxisStatus[9][4]`, биты `Selections[0..2]`), эхоируя их
+//!     при subsequent reads;
+//!   - чанковую (TASK17, стратегия A: `4D <path с 80 03> <CB 00> <count>
+//!     <срез LREAL>`; см. [`handle_chunk_write`]) — байтовый оверлей массива
+//!     `raw_arrays`, видимый при subsequent поэлементном/чанковом чтении;
+//!   - целую маску `BOOL[32]` (4-байтовый payload типа BOOL для тега
+//!     `Selections` — заменяет маску целиком, TASK17);
+//!
+//!   `0x53` (чанковая запись fragmented) не принимается никогда — формат не
+//!   подтверждён;
+//! - `fault_after_writes = Some(n)` (TASK17) — симуляция обрыва связи: после
+//!   n запросов сервисов записи соединение закрывается без ответа;
+//! - `reject_chunked_writes = true` (TASK17) — чанковые записи `0x4D + 80 03`
+//!   отвергаются `0x08` даже при `accept_writes`; поэлементные (стратегия B)
+//!   принимаются — обкатка fallback-пути загрузчика рецепта;
+//! - `cell_overrides` (TASK17) — оверрайд LREAL-ячеек `(тег, row, col)` при
+//!   чтении (поверх базовых/динамических значений и оверлея записей): стенд
+//!   для гейтов (состояние станка) без засорения write-path;
 //! - счётчик `write_requests()` (TASK13) учитывает ВСЕ полученные сервисы
 //!   записи `0x4D`/`0x53` (и принятые, и отвергнутые) — read-only проверка
 //!   поллера остаётся валидной.
@@ -156,6 +172,22 @@ pub struct MockOptions {
     /// значения тегов и эхоит их при subsequent reads. Дефолт `false` —
     /// запись отвергается статусом `0x08` (поведение TASK13).
     pub accept_writes: bool,
+    /// Симуляция обрыва связи посреди записи (TASK17): после N принятых
+    /// запросов сервисов записи (`0x4D`/`0x53`, принятых или отвергнутых)
+    /// mock закрывает соединение БЕЗ ответа — клиент видит разрыв.
+    /// Дефолт `None` — обрывов нет.
+    pub fault_after_writes: Option<usize>,
+    /// Отвергать ЧАНКОВЫЕ записи `0x4D + 80 03` (TASK17, стратегия A), даже
+    /// при `accept_writes = true` — статус `0x08`. Поэлементные записи
+    /// (стратегия B) при этом принимаются. Сценарий «ПЛК не поддерживает
+    /// offset-запись» для обкатки fallback-пути. Дефолт `false`.
+    pub reject_chunked_writes: bool,
+    /// Оверрайд LREAL-ячеек (TASK17): `(тег, row, col) -> значение`;
+    /// применяется при чтении поверх базовых/динамических значений и
+    /// оверлея записанных ячеек. Стенд для гейтов (состояние станка —
+    /// например `AxisStatus(9,1)=2, (9,2)=0` — гейт движения проходит) без
+    /// засорения write-path. Дефолт — пусто.
+    pub cell_overrides: Vec<((String, usize, usize), f64)>,
 }
 
 impl Default for MockOptions {
@@ -169,6 +201,9 @@ impl Default for MockOptions {
             axis_oscillation_period: 20,
             selections_toggle_every: 8,
             accept_writes: false,
+            fault_after_writes: None,
+            reject_chunked_writes: false,
+            cell_overrides: Vec::new(),
         }
     }
 }
@@ -261,13 +296,18 @@ struct MockDb {
     written: Mutex<WrittenState>,
 }
 
-/// Записанные в ПЛК значения (переопределения чтения; TASK15).
+/// Записанные в ПЛК значения (переопределения чтения; TASK15/TASK17).
 #[derive(Default)]
 struct WrittenState {
     /// Скалярные теги (`Adim_Bukum`, `AktifAdim`, маска `Selections`, ...).
     scalars: HashMap<String, Scalar>,
     /// Ячейки 2D-массивов: имя -> (row, col) -> LREAL (`AxisStatus[9][4]`).
     cells: HashMap<String, HashMap<(usize, usize), f64>>,
+    /// Байтовые оверлеи массивов после ЧАНКОВЫХ записей (TASK17): имя ->
+    /// весь массив (row-major LREAL). Переопределяют базовый массив при
+    /// поэлементном и чанковом чтении; ячейки [`WrittenState::cells`]
+    /// накладываются поверх (точечные записи `0x4D` TASK15).
+    raw_arrays: HashMap<String, Vec<u8>>,
 }
 
 /// Блокировка [`MockDb::written`] с восстановлением после отравления.
@@ -569,7 +609,7 @@ const BOOL32_BITS: u16 = 32;
 ///   маски (оставшиеся биты сохраняются).
 ///
 /// Все отказы — статус `0x05` (путь/данные недоступны); успех — `CD 00 00 00`.
-fn handle_write_tag(cip: &[u8], db: &MockDb) -> Vec<u8> {
+fn handle_write_tag(cip: &[u8], db: &MockDb, options: &MockOptions) -> Vec<u8> {
     // Шапка: 4D <path_words> <path> + минимум data_type(2) + count(2).
     if cip.len() < 6 {
         return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
@@ -591,19 +631,43 @@ fn handle_write_tag(cip: &[u8], db: &MockDb) -> Vec<u8> {
     if name.contains('[') || name.contains(']') {
         return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
     }
-    // Чанковая запись (`80 03`) не поддерживается: формат не подтверждён.
-    if path.chunk.is_some() {
-        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
-    }
 
     let data = &cip[path_end..];
+    if data.len() < 4 {
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
     let data_type = u16::from_le_bytes([data[0], data[1]]);
     let count = u16::from_le_bytes([data[2], data[3]]);
+    let value = &data[4..];
+
+    // Чанковая запись (TASK17, стратегия A): `0x4D + 80 03` — срез LREAL
+    // по смещению; принимается только при `accept_writes`.
+    if let Some((offset, chunk_len)) = path.chunk {
+        if !path.indices.is_empty() {
+            return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+        }
+        return handle_chunk_write(&name, offset, chunk_len, data, db, options);
+    }
+
     if count != WRITE_ELEMENT_COUNT {
         // Поэлементная запись — единственный подтверждённый режим (PCAP).
         return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
     }
-    let value = &data[4..];
+
+    let mut written = lock_written(db);
+
+    // Целая маска BOOL[32] (Selections, TASK17): 4-байтовый payload
+    // заменяет маску целиком (поэлементная запись — другие ветки).
+    if path.indices.is_empty()
+        && data_type == DT_BOOL
+        && value.len() == 4
+        && matches!(db.scalars.get(name.as_str()), Some(Scalar::Bool32(_)))
+    {
+        let mask = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+        written.scalars.insert(name, Scalar::Bool32(mask));
+        return cip_write_ok_reply();
+    }
+
     let write_value = match (data_type, value) {
         (DT_BOOL, v) if !v.is_empty() && v.len() <= 2 => WriteValue::Bool(v[0] != 0),
         (DT_INT, v) if v.len() >= 2 => WriteValue::Int(i16::from_le_bytes([v[0], v[1]])),
@@ -615,7 +679,6 @@ fn handle_write_tag(cip: &[u8], db: &MockDb) -> Vec<u8> {
         _ => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
     };
 
-    let mut written = lock_written(db);
     if path.indices.is_empty() {
         // Скаляр без индексов: тип записываемого значения = тип тега.
         let current = match db.scalars.get(name.as_str()) {
@@ -667,6 +730,65 @@ fn handle_write_tag(cip: &[u8], db: &MockDb) -> Vec<u8> {
     cip_write_ok_reply()
 }
 
+/// Чанковая запись `0x4D + 0x80 0x03` (TASK17, стратегия A): срез LREAL
+/// массива по смещению `offset` длиной `chunk_len` байт.
+///
+/// Условия приёма (иначе статус `0x05`): тип `LREAL`; `count * 8 ==
+/// chunk_len` (число элементов = байты/8); тег — 2D-массив из `db.dims`;
+/// `offset + chunk_len` в пределах массива. Срез применяется к ТЕКУЩЕМУ
+/// оверлею (или базовому массиву) и сохраняется в `raw_arrays` — последующее
+/// поэлементное и чанковое чтение возвращают записанные байты.
+fn handle_chunk_write(
+    name: &str,
+    offset: u32,
+    chunk_len: u16,
+    data: &[u8],
+    db: &MockDb,
+    options: &MockOptions,
+) -> Vec<u8> {
+    // Сценарий «ПЛК отвергает offset-запись» (TASK17, стратегия B): чанковая
+    // запись — 0x08, поэлементная принимается (см. dispatch `handle_cip_request`).
+    if options.reject_chunked_writes {
+        return cip_status_reply(SVC_WRITE_TAG, ST_SERVICE_NOT_SUPPORTED);
+    }
+    let reject = || cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    // Тело запроса: <type u16 LE> <count u16 LE> <value...> (длина >= 4
+    // проверена вызывающим `handle_write_tag`).
+    let data_type = u16::from_le_bytes([data[0], data[1]]);
+    let count = u16::from_le_bytes([data[2], data[3]]);
+    let value = &data[4..];
+    if data_type != DT_LREAL {
+        return reject();
+    }
+    let chunk_len = usize::from(chunk_len);
+    if chunk_len == 0 || count as usize * 8 != chunk_len || value.len() != chunk_len {
+        return reject();
+    }
+    let (rows, cols) = match db.dims.get(name) {
+        Some(d) => *d,
+        None => return reject(),
+    };
+    let total = rows * cols * 8;
+    let Ok(start) = usize::try_from(offset) else {
+        return reject();
+    };
+    if start + chunk_len > total {
+        return reject();
+    }
+    let mut written = lock_written(db);
+    // Текущий оверлей, иначе базовый массив (один и тот же размер).
+    let mut array = match written.raw_arrays.get(name) {
+        Some(existing) if existing.len() == total => existing.clone(),
+        _ => match db.arrays.get(name) {
+            Some(base) if base.len() == total => base.clone(),
+            _ => return reject(),
+        },
+    };
+    array[start..start + chunk_len].copy_from_slice(&value[..chunk_len]);
+    written.raw_arrays.insert(name.to_owned(), array);
+    cip_write_ok_reply()
+}
+
 /// Обрабатывает CIP-запрос из SendRRData; возвращает CIP-ответ.
 ///
 /// `probed` — теги, для которых в текущем соединении уже прочитан `0x4B`
@@ -706,7 +828,7 @@ fn handle_cip_request(
             // (TASK15), иначе — старый ответ `0x08` (Service not supported).
             write_counter.fetch_add(1, Ordering::SeqCst);
             if options.accept_writes && cip[0] == SVC_WRITE_TAG {
-                handle_write_tag(cip, db)
+                handle_write_tag(cip, db, options)
             } else {
                 cip_status_reply(cip[0], ST_SERVICE_NOT_SUPPORTED)
             }
@@ -801,7 +923,12 @@ fn handle_chunk_read(
         // Чанк без предшествующего 0x4B для этого тега в текущем соединении.
         return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
     }
-    let bytes = match db.arrays.get(name) {
+    // Базовые байты: оверлей чанковых записей (TASK17), иначе массив из PCAP.
+    let overlay = lock_written(db).raw_arrays.get(name).cloned();
+    let bytes: &[u8] = match overlay
+        .as_deref()
+        .or_else(|| db.arrays.get(name).map(Vec::as_slice))
+    {
         Some(b) => b,
         None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
     };
@@ -821,11 +948,18 @@ fn handle_chunk_read(
     };
     // Записанные ячейки (TASK15) переопределяют и базовые, и динамические.
     overlay_written_cells(db, name, &mut out, start);
+    // Тестовые оверрайды ячеек (TASK17) — поверх всего (детерминированный
+    // стенд для гейтов: состояние станка без засорения write-path).
+    apply_cell_overrides(db, name, &mut out, start, options);
     cip_read_reply(DT_LREAL, &out)
 }
 
 /// Накладывает записанные ячейки 2D-массива (TASK15) на срез `out`,
 /// соответствующий абсолютному смещению `start` в массиве.
+///
+/// Ячейка может попадать в окно [start, start+out.len()) ЧАСТИЧНО (чанк
+/// чтения 492 B не кратен 8 — LREAL режется по границе чанка): копируется
+/// только пересечение ячейки с окном.
 fn overlay_written_cells(db: &MockDb, name: &str, out: &mut [u8], start: usize) {
     let cols = match db.dims.get(name) {
         Some((_, cols)) => *cols,
@@ -835,10 +969,17 @@ fn overlay_written_cells(db: &MockDb, name: &str, out: &mut [u8], start: usize) 
     let Some(cells) = written.cells.get(name) else {
         return;
     };
+    let win_end = start + out.len();
     for ((row, col), value) in cells {
         let offset = (row * cols + col) * 8;
-        if offset >= start && offset + 8 <= start + out.len() {
-            out[offset - start..offset - start + 8].copy_from_slice(&value.to_le_bytes());
+        // Пересечение [offset, offset+8) и окна [start, win_end).
+        let from = offset.max(start);
+        let to = (offset + 8).min(win_end);
+        if from < to {
+            let src = from - offset;
+            let dst = from - start;
+            out[dst..dst + (to - from)]
+                .copy_from_slice(&value.to_le_bytes()[src..src + (to - from)]);
         }
     }
 }
@@ -863,7 +1004,15 @@ fn handle_element_read(
     if i >= rows || j >= cols {
         return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
     }
-    let bytes = &db.arrays[name];
+    // Базовые байты: оверлей чанковых записей (TASK17), иначе массив из PCAP.
+    let overlay = lock_written(db).raw_arrays.get(name).cloned();
+    let bytes: &[u8] = match overlay
+        .as_deref()
+        .or_else(|| db.arrays.get(name).map(Vec::as_slice))
+    {
+        Some(b) => b,
+        None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
+    };
     let start = (i * cols + j) * 8;
     let mut out = if options.dynamic && name == TAG_AXIS_STATUS {
         let dynamic = dynamic_axis_status_bytes(request, bytes, options);
@@ -873,7 +1022,44 @@ fn handle_element_read(
     };
     // Записанная ячейка (TASK15) переопределяет значение чтения.
     overlay_written_cells(db, name, &mut out, start);
+    // Тестовые оверрайды ячеек (TASK17) — поверх всего (стенд для гейтов).
+    apply_cell_overrides(db, name, &mut out, start, options);
     cip_read_reply(DT_LREAL, &out)
+}
+
+/// Тестовые оверрайды LREAL-ячеек (TASK17, `MockOptions::cell_overrides`):
+/// `(тег, row, col) -> значение` накладываются на срез `out` (абсолютное
+/// смещение `start`) поверх базовых/динамических значений и оверлея
+/// записанных ячеек.
+fn apply_cell_overrides(
+    db: &MockDb,
+    name: &str,
+    out: &mut [u8],
+    start: usize,
+    options: &MockOptions,
+) {
+    if options.cell_overrides.is_empty() {
+        return;
+    }
+    let Some((_, cols)) = db.dims.get(name) else {
+        return;
+    };
+    let win_end = start + out.len();
+    for ((tag, row, col), value) in &options.cell_overrides {
+        if tag != name {
+            continue;
+        }
+        let offset = (row * cols + col) * 8;
+        // Пересечение с окном (LREAL может резаться границей чанка).
+        let from = offset.max(start);
+        let to = (offset + 8).min(win_end);
+        if from < to {
+            let src = from - offset;
+            let dst = from - start;
+            out[dst..dst + (to - from)]
+                .copy_from_slice(&value.to_le_bytes()[src..src + (to - from)]);
+        }
+    }
 }
 
 /// Чтение без индексов: `BOOL[32]` / скаляры; 2D-массив без индексов -> `0x11`.
@@ -1043,6 +1229,18 @@ fn serve_connection(
                     let name_len = u16::from_le_bytes([cip[6], cip[7]]) as usize;
                     if cip.len() >= 8 + name_len {
                         probed.insert(String::from_utf8_lossy(&cip[8..8 + name_len]).into_owned());
+                    }
+                }
+                // Симуляция обрыва связи посреди записи (TASK17): после N
+                // запросов сервисов записи mock закрывает соединение без
+                // ответа — клиент видит разрыв (обрыв посреди записи).
+                let is_write_service =
+                    cip[0] == SVC_WRITE_TAG || cip[0] == SVC_WRITE_TAG_FRAGMENTED;
+                if is_write_service {
+                    if let Some(n) = options.fault_after_writes {
+                        if write_counter.load(Ordering::SeqCst) >= n as u64 {
+                            return; // соединение закрыто без ответа
+                        }
                     }
                 }
                 let cip_reply = handle_cip_request(

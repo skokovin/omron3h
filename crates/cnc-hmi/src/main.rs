@@ -1,10 +1,11 @@
-//! Точка входа: Bevy-приложение c egui-экраном FormMain (киоск 1024×729)
-//! и экраном Otomatik (TASK12).
+//! Точка входа: Bevy-приложение c egui-экраном FormMain (киоск 1024×729),
+//! экраном Otomatik (TASK12) и экраном Reçete (TASK17).
 //!
 //! Окно без decorations и нерастягиваемое (аналог FormBorderStyle.None из VB);
 //! заголовок «cnc-hmi». Навигация: FormMain → Otomatik по кнопке
-//! «Otomatik Çalışma» (Button2, Tag «Otomatik»); возврат — кнопкой «Menü»
-//! на экране Otomatik (аналог оригинального MenuExit → FormMain).
+//! «Otomatik Çalışma» (Button2, Tag «Otomatik»); FormMain → Reçete по кнопке
+//! «Reçete Sayfası» (Button5, Tag «Reçete», TASK17); возврат — кнопкой «Menü»
+//! на экранах Otomatik/Reçete (аналог оригинального MenuExit → FormMain).
 //!
 //! Источник данных экрана Otomatik (TASK13) — фоновый [`PlcPoller`]
 //! (cnc-plc): экран Otomatik получает живую [`OtomatikModel`] из
@@ -29,6 +30,16 @@
 //! меш строится из программы гибки (`cnc_hmi::pipe_preview` →
 //! `cnc_model::pipe3d`) с кэшем перестроек; egui-панель «Önizleme 3D»
 //! прозрачная — 3D-сцена просвечивает под egui-оверлеем.
+//!
+//! Экран Reçete (TASK17): список рецептов с диска (`--recipe-dir <path>`,
+//! дефолт `C:\Rolling\Recipe`; битые файлы помечаются, не роняют UI),
+//! 3D-превью выбранного рецепта вместо `FileListBox1` (ресурс
+//! [`RecipePreviewData`] переключает [`pipe_preview_system`] с live-модели
+//! на рецепт) и загрузка «Makineye Yükle»
+//! ([`cnc_hmi::recipe_load`]: гейты, чанковая `0x4D` + fallback, read-back,
+//! верификация с якорями, полевой журнал). `--legacy-selections` — запись
+//! `Selections` все-True (старое поведение VB); по умолчанию — честно из
+//! файла.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,13 +53,15 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use cnc_hmi::form_main::{FormMainAssets, FormMainState, draw_form_main, load_form_main_assets};
 use cnc_hmi::layout;
 use cnc_hmi::otomatik_screen::{OtomatikScreenAction, ScreenSource, draw_otomatik_screen};
-use cnc_hmi::pipe_preview::{PipeScene, pipe_preview_system};
+use cnc_hmi::pipe_preview::{PipeScene, RecipePreviewData, pipe_preview_system};
+use cnc_hmi::recete_screen::{ReceteAction, ReceteUi, draw_recete_screen};
+use cnc_hmi::recipe_load::SelectionsMode;
 use cnc_hmi::write_path::{FieldLog, FieldOp, WriteUi};
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
 use cnc_plc::poller::{PlcConfig, PlcPoller};
 use cnc_plc::tags::PollScreen;
 
-/// Активный экран приложения (FormMain ↔ Otomatik; TASK12).
+/// Активный экран приложения (FormMain ↔ Otomatik ↔ Reçete; TASK12/17).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Screen {
     /// Главное окно FormMain (VB FormMain).
@@ -56,6 +69,9 @@ enum Screen {
     FormMain,
     /// Экран «Otomatik Çalışma» (VB FormOtomatik, TASK12).
     Otomatik,
+    /// Экран «Reçete Sayfası» (VB FormReçete, TASK17): список рецептов,
+    /// 3D-превью, загрузка «Makineye Yükle».
+    Recete,
 }
 
 /// Цель подключения ПЛК из CLI (TASK13).
@@ -70,10 +86,27 @@ enum PlcTarget {
     Plc(Option<String>),
 }
 
+/// Разобранные параметры CLI (TASK13/15/17).
+#[derive(Debug)]
+struct CliOptions {
+    /// Цель подключения ПЛК.
+    target: PlcTarget,
+    /// Путь полевого журнала (`--field-log`; `None` — выключен).
+    field_log: Option<PathBuf>,
+    /// Каталог рецептов (`--recipe-dir`; `None` — дефолт `C:\Rolling\Recipe`).
+    recipe_dir: Option<PathBuf>,
+    /// `--legacy-selections`: запись `Selections` все-True (старое поведение
+    /// VB-бага Trim); по умолчанию — честно из файла.
+    legacy_selections: bool,
+}
+
+/// Каталог рецептов по умолчанию (HMI-ПК станка; RECIPE_LOAD_FLOW §11).
+const DEFAULT_RECIPE_DIR: &str = r"C:\Rolling\Recipe";
+
 fn usage() {
     println!("cnc-hmi — HMI станка CANSA 217 CNC32R3_5x (TASK13: live-источник Otomatik)");
     println!(
-        "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]]"
+        "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]] [--recipe-dir <path>] [--legacy-selections]"
     );
     println!("  --mock [<addr>]  in-process MockPlc (dynamic) на loopback;");
     println!("                   с адресом — подключение к внешнему mock-plc");
@@ -82,17 +115,24 @@ fn usage() {
     println!("                   полевой журнал (TASK15): все операции связи/");
     println!("                   записи/read-back; без пути — field_log.txt рядом");
     println!("                   с исполняемым файлом; ротация по размеру");
+    println!("  --recipe-dir <path>");
+    println!(
+        "                   каталог рецептов экрана Reçete (TASK17; дефолт {DEFAULT_RECIPE_DIR})"
+    );
+    println!("  --legacy-selections");
+    println!("                   запись Selections все-True (старое поведение VB);");
+    println!("                   по умолчанию — честно из файла рецепта");
     println!("  (без флагов)     подключение к configured-адресу по умолчанию");
     println!("  -h, --help       эта справка");
 }
 
 /// Разбор аргументов CLI (anyhow — бинарь, правило 7 `AGENTS.md`).
-/// Возвращает цель подключения и путь полевого журнала (TASK15; `None` —
-/// журнал выключен).
-fn parse_args() -> anyhow::Result<(PlcTarget, Option<PathBuf>)> {
+fn parse_args() -> anyhow::Result<CliOptions> {
     let mut args = std::env::args().skip(1);
     let mut target: Option<PlcTarget> = None;
     let mut field_log: Option<PathBuf> = None;
+    let mut recipe_dir: Option<PathBuf> = None;
+    let mut legacy_selections = false;
     while let Some(arg) = args.next() {
         let slot = |slot: &mut Option<PlcTarget>, value: PlcTarget| -> anyhow::Result<()> {
             if slot.is_some() {
@@ -135,6 +175,18 @@ fn parse_args() -> anyhow::Result<(PlcTarget, Option<PathBuf>)> {
             other if other.starts_with("--field-log=") => {
                 field_log = Some(PathBuf::from(other["--field-log=".len()..].to_owned()));
             }
+            // `--recipe-dir <path>` (TASK17): каталог рецептов экрана Reçete.
+            "--recipe-dir" => {
+                let dir = anyhow::Context::context(args.next(), "--recipe-dir требует путь")?;
+                recipe_dir = Some(PathBuf::from(dir));
+            }
+            other if other.starts_with("--recipe-dir=") => {
+                recipe_dir = Some(PathBuf::from(other["--recipe-dir=".len()..].to_owned()));
+            }
+            // `--legacy-selections` (TASK17, шаг 5): Selections все-True.
+            "--legacy-selections" => {
+                legacy_selections = true;
+            }
             "-h" | "--help" => {
                 usage();
                 std::process::exit(0);
@@ -142,7 +194,12 @@ fn parse_args() -> anyhow::Result<(PlcTarget, Option<PathBuf>)> {
             other => anyhow::bail!("неизвестный аргумент: {other}"),
         }
     }
-    Ok((target.unwrap_or(PlcTarget::Plc(None)), field_log))
+    Ok(CliOptions {
+        target: target.unwrap_or(PlcTarget::Plc(None)),
+        field_log,
+        recipe_dir,
+        legacy_selections,
+    })
 }
 
 /// Разбор «ip:port» (TASK13: `--mock <addr>` / `--addr <ip:port>`).
@@ -250,8 +307,13 @@ fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Opti
 /// Система UI приложения: шрифты один раз, затем отрисовка активного экрана.
 /// Клик по любой кнопке FormMain — лог и сохранение id в [`FormMainState`];
 /// Tag «Çıkış» шлёт [`AppExit::Success`] (закрытие окна, внутри form_main);
-/// Tag «Otomatik» переключает экран на Otomatik; «Menü» на экране Otomatik —
-/// возврат на FormMain.
+/// Tag «Otomatik» переключает экран на Otomatik, Tag «Reçete» — на экран
+/// Reçete (TASK17); «Menü» на экранах Otomatik/Reçete — возврат на FormMain.
+///
+/// 3D-превью рецепта (TASK17): на экране Reçete при выбранном рецепте
+/// устанавливается ресурс [`RecipePreviewData`] — `pipe_preview_system`
+/// рисует трубу рецепта вместо live-модели; вне экрана Reçete ресурс
+/// снимается (live-превью экрана Otomatik).
 #[allow(clippy::too_many_arguments)] // Bevy-система: ресурсы идут параметрами.
 fn app_ui_system(
     mut contexts: EguiContexts,
@@ -260,6 +322,8 @@ fn app_ui_system(
     source: Res<ScreenSource>,
     mut state: ResMut<FormMainState>,
     mut write_ui: ResMut<WriteUi>,
+    mut recete: ResMut<ReceteUi>,
+    mut commands: Commands,
     mut exit_events: MessageWriter<AppExit>,
     mut fonts_ready: Local<bool>,
 ) {
@@ -281,9 +345,16 @@ fn app_ui_system(
         Screen::FormMain => {
             if let Some(spec) = draw_form_main(&mut contexts, &assets, &mut exit_events) {
                 state.last_clicked = Some(spec.id);
-                if layout::button_action(spec.tag) == Some(layout::MainButtonAction::OpenOtomatik) {
-                    println!("[App] Кнопка «Otomatik Çalışma» (Button2) → экран Otomatik");
-                    *screen = Screen::Otomatik;
+                match layout::button_action(spec.tag) {
+                    Some(layout::MainButtonAction::OpenOtomatik) => {
+                        println!("[App] Кнопка «Otomatik Çalışma» (Button2) → экран Otomatik");
+                        *screen = Screen::Otomatik;
+                    }
+                    Some(layout::MainButtonAction::OpenRecete) => {
+                        println!("[App] Кнопка «Reçete Sayfası» (Button5) → экран Reçete");
+                        *screen = Screen::Recete;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -305,6 +376,36 @@ fn app_ui_system(
                 *screen = Screen::FormMain;
             }
         }
+        Screen::Recete => {
+            let Ok(ctx) = contexts.ctx_mut() else {
+                return;
+            };
+            let viewport = ctx.viewport_rect();
+            let mut ui = egui::Ui::new(
+                ctx.clone(),
+                egui::Id::new("recete_root"),
+                egui::UiBuilder::new().max_rect(viewport),
+            );
+            if let Some(ReceteAction::BackToMain) =
+                draw_recete_screen(&mut ui, &mut recete, &mut write_ui, &source)
+            {
+                println!("[App] Кнопка «Menü» → возврат на FormMain");
+                *screen = Screen::FormMain;
+            }
+            // 3D-превью выбранного рецепта (TASK17, шаг 2).
+            match recete.selection() {
+                Some(selection) => commands.insert_resource(RecipePreviewData {
+                    name: selection.name.clone(),
+                    model: selection.model.clone(),
+                    settings: Some(selection.recipe.settings),
+                }),
+                None => commands.remove_resource::<RecipePreviewData>(),
+            }
+        }
+    }
+    // Вне экрана Reçete превью рецепта нет — live-модель (экран Otomatik).
+    if *screen != Screen::Recete {
+        commands.remove_resource::<RecipePreviewData>();
     }
 }
 
@@ -322,7 +423,7 @@ fn setup(mut commands: Commands) {
 }
 
 fn main() -> anyhow::Result<()> {
-    let (target, field_log_path) = parse_args()?;
+    let cli = parse_args()?;
 
     // Assets проверены до запуска Bevy — иначе чёрный экран без внятной ошибки.
     for relative in [layout::BACKGROUND_ASSET, layout::FLAG_ASSET] {
@@ -332,7 +433,7 @@ fn main() -> anyhow::Result<()> {
 
     // Живой источник экрана Otomatik (TASK13). `mock` держится в `main`,
     // чтобы in-process `MockPlc` жил всё время работы приложения.
-    let (source, mock) = build_screen_source(&target)?;
+    let (source, mock) = build_screen_source(&cli.target)?;
 
     // Write-path (TASK15): конфигурация подключения — у поллера (write-path
     // использует ОТДЕЛЬНОЕ CIP-соединение к тому же адресу; поллер остаётся
@@ -341,11 +442,26 @@ fn main() -> anyhow::Result<()> {
         ScreenSource::Live { poller } => poller.config(),
         ScreenSource::Static(_) => PlcConfig::default(),
     };
-    let field_log = field_log_path.map(FieldLog::new);
+    let field_log = cli.field_log.map(FieldLog::new);
     if let Some(log) = &field_log {
         println!("[App] полевой журнал: {}", log.path().display());
         log.log(FieldOp::Info, "APP", "start", "OK", None);
     }
+
+    // Экран Reçete (TASK17): каталог рецептов (`--recipe-dir`; дефолт —
+    // HMI-ПК станка `C:\Rolling\Recipe`) и режим Selections
+    // (`--legacy-selections` — старое поведение VB, иначе честно из файла).
+    let recipe_dir = cli
+        .recipe_dir
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RECIPE_DIR));
+    let selections_mode = if cli.legacy_selections {
+        println!("[App] --legacy-selections: Selections все-True (legacy-поведение VB)");
+        SelectionsMode::LegacyAllTrue
+    } else {
+        SelectionsMode::Honest
+    };
+    println!("[App] каталог рецептов: {}", recipe_dir.display());
+    let recete_ui = ReceteUi::new(recipe_dir, selections_mode);
 
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.08, 0.08, 0.1)))
@@ -383,6 +499,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<FormMainState>()
         .init_resource::<Screen>()
         .init_resource::<PipeScene>()
+        .insert_resource(recete_ui)
         .add_systems(Startup, (setup, load_form_main_assets))
         // 3D-превью трубы (TASK14): перестроение по кэшу + фиксированная камера.
         .add_systems(Update, pipe_preview_system)

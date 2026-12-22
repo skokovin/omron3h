@@ -150,8 +150,20 @@ pub fn settings_table(raw: &[f64]) -> Option<[[f64; SETTINGS_COLS]; SETTINGS_ROW
 // Ключ кэша и сам кэш
 // ---------------------------------------------------------------------------
 
+/// Источник превью (TASK17, шаг 2): в ключе кэша, чтобы live-модель и
+/// превью рецепта с одинаковым содержимым программы не давали коллизию кэша
+/// (перестроение при переключении экранов).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PreviewSource {
+    /// Live-экран Otomatik: модель из снимка поллера (дефолт).
+    #[default]
+    Live,
+    /// Экран Reçete: модель выбранного рецепта с диска.
+    Recipe,
+}
+
 /// Ключ перестроения (TASK14, шаг 1): `(len, active_row, hash строк)` +
-/// хэш таблицы калипов (радиусы гиба зависят от kalıp-таблицы).
+/// хэш таблицы калипов (радиусы гиба зависят от kalıp-таблицы) + источник.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PreviewKey {
     /// Число строк программы.
@@ -162,13 +174,25 @@ pub struct PreviewKey {
     pub program_hash: u64,
     /// Хэш таблицы калипов; 0 — таблицы нет.
     pub settings_hash: u64,
+    /// Источник превью (Live/Recipe — TASK17).
+    pub source: PreviewSource,
 }
 
-/// Ключ по модели + таблице калипов (детерминированный FNV-1a).
+/// Ключ по модели + таблице калипов (источник — [`PreviewSource::Live`]).
 #[must_use]
 pub fn preview_key(
     model: &OtomatikModel,
     settings: Option<&[[f64; SETTINGS_COLS]; SETTINGS_ROWS]>,
+) -> PreviewKey {
+    preview_key_with_source(model, settings, PreviewSource::Live)
+}
+
+/// Ключ по модели + таблице калипов + источнику (детерминированный FNV-1a).
+#[must_use]
+pub fn preview_key_with_source(
+    model: &OtomatikModel,
+    settings: Option<&[[f64; SETTINGS_COLS]; SETTINGS_ROWS]>,
+    source: PreviewSource,
 ) -> PreviewKey {
     let mut program_hash = HASH_OFFSET;
     for row in &model.program_rows {
@@ -193,6 +217,7 @@ pub fn preview_key(
         active_row: model.active_row,
         program_hash,
         settings_hash,
+        source,
     }
 }
 
@@ -316,6 +341,21 @@ pub struct PipeScene {
     pub framed_key: Option<PreviewKey>,
 }
 
+/// Данные превью рецепта (TASK17, шаг 2): пока ресурс присутствует,
+/// [`pipe_preview_system`] показывает трубу ВЫБРАННОГО рецепта (экран Reçete)
+/// вместо live-модели. Устанавливается экраном Reçete при выборе рецепта,
+/// снимается при выходе с экрана (live-превью экрана Otomatik).
+#[derive(Resource, Clone)]
+pub struct RecipePreviewData {
+    /// Имя рецепта (для отладки/журнала).
+    pub name: String,
+    /// Модель программы рецепта (`OtomatikModel::from_plc`, активная строка —
+    /// SON: превью показывает всю программу до конца).
+    pub model: OtomatikModel,
+    /// Таблица калипов рецепта (`Settings`): радиус трубы + kalıp-радиусы.
+    pub settings: Option<[[f64; SETTINGS_COLS]; SETTINGS_ROWS]>,
+}
+
 /// Данные кадра превью: модель + таблица калипов (Live — из снимка поллера).
 fn preview_frame_data(
     source: &ScreenSource,
@@ -333,16 +373,27 @@ fn preview_frame_data(
 
 /// Система обновления превью (Update): пересборка меша по кэшу + фиксированная
 /// камера. Headless-совместима: без рендерера нужны только ресурсы `Assets`.
+///
+/// Источник модели (TASK17): при присутствии ресурса [`RecipePreviewData`]
+/// — превью ВЫБРАННОГО рецепта (экран Reçete, вместо live-станка); иначе —
+/// live-модель из [`ScreenSource`] (экран Otomatik).
 pub fn pipe_preview_system(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     source: Res<ScreenSource>,
+    recipe_preview: Option<Res<RecipePreviewData>>,
     mut scene: ResMut<PipeScene>,
     mut cameras: Query<&mut Transform, With<Camera3d>>,
 ) {
-    let (model, settings) = preview_frame_data(&source);
-    let key = preview_key(&model, settings.as_ref());
+    let (model, settings, source_kind) = match recipe_preview.as_deref() {
+        Some(data) => (data.model.clone(), data.settings, PreviewSource::Recipe),
+        None => {
+            let (model, settings) = preview_frame_data(&source);
+            (model, settings, PreviewSource::Live)
+        }
+    };
+    let key = preview_key_with_source(&model, settings.as_ref(), source_kind);
     let pipe_radius = pipe_radius_from_settings(settings.as_ref());
     // Труба = строки программы до активной строки включительно (AktifAdim).
     let prefix_end = (model.active_row + 1).min(model.program_rows.len());
@@ -635,6 +686,68 @@ mod tests {
         }
         let idx = mesh.indices().expect("индексы");
         assert_eq!(idx.iter().count(), 6);
+    }
+
+    #[test]
+    fn preview_key_source_prevents_cache_collision() {
+        // TASK17: одинаковая программа у live-модели и превью рецепта —
+        // разные ключи (иначе кэш не перестроился бы при смене экрана).
+        let table = kalip_table();
+        let model = OtomatikModel {
+            program_rows: vec![row(0, ProgOp::Bukum, 1.0, 100.0, 0.0, 0.0)],
+            active_row: 0,
+            ..Default::default()
+        };
+        let live = preview_key(&model, Some(&table));
+        let recipe = preview_key_with_source(&model, Some(&table), PreviewSource::Recipe);
+        assert_eq!(live.source, PreviewSource::Live);
+        assert_eq!(recipe.source, PreviewSource::Recipe);
+        assert_ne!(live, recipe);
+        // Тот же источник — детерминизм.
+        assert_eq!(
+            preview_key_with_source(&model, Some(&table), PreviewSource::Recipe),
+            recipe
+        );
+    }
+
+    #[test]
+    fn recipe_preview_overrides_live_source() {
+        // TASK17, шаг 2: при RecipePreviewData превью строится из рецепта
+        // (экран Reçete), а не из live-источника.
+        let mut app = App::new();
+        app.insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(ScreenSource::Static(Box::new(
+                crate::otomatik_screen::demo_model(),
+            )))
+            .init_resource::<PipeScene>()
+            .add_systems(Update, pipe_preview_system);
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::default()));
+
+        // Превью рецепта: одна строка Büküm (короткая программа).
+        let recipe_model = OtomatikModel {
+            program_rows: vec![row(0, ProgOp::Bukum, 1.0, 100.0, 0.0, 0.0)],
+            active_row: 0,
+            ..Default::default()
+        };
+        app.insert_resource(RecipePreviewData {
+            name: "test_recipe".to_owned(),
+            model: recipe_model,
+            settings: None,
+        });
+
+        app.update();
+
+        let scene = app.world().resource::<PipeScene>();
+        assert!(scene.entity.is_some(), "меш превью рецепта создан");
+        assert_eq!(
+            scene.framed_key.map(|k| k.source),
+            Some(PreviewSource::Recipe),
+            "кадрирование по превью рецепта"
+        );
+        // Строк в кадрированном ключе — одна (программа рецепта, не demo).
+        assert_eq!(scene.framed_key.map(|k| k.rows_len), Some(1));
     }
 
     #[test]

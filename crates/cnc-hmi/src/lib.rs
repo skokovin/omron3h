@@ -29,9 +29,20 @@
 //! - [`write_path`] — write-path (TASK15): предохранители записи кнопок
 //!   (Connected-only, модальное подтверждение, read-back, откат), IO-исполнитель
 //!   `0x4D` и полевой журнал `--field-log`.
+//! - [`recipe_list`] — список рецептов с диска (TASK17, шаг 1): метаданные
+//!   файлов (имя, размер, статус парсинга); битые помечаются, не роняют UI.
+//! - [`recipe_load`] — загрузка рецепта в ПЛК «Makineye Yükle» (TASK17, шаг 3):
+//!   гейты (движение/SON), чанковая запись `0x4D` (стратегия A) с read-back и
+//!   повтором, fallback поэлементно (стратегия B), верификация с якорями.
+//! - [`recete_screen`] — экран «Reçete Sayfası» (TASK17, шаги 1–3): список
+//!   рецептов с диска (замена `FileListBox1`), 3D-превью выбранного рецепта +
+//!   таблица программы, модальное подтверждение и загрузка в ПЛК.
 
 pub mod form_main;
 pub mod layout;
 pub mod otomatik_screen;
 pub mod pipe_preview;
+pub mod recete_screen;
+pub mod recipe_list;
+pub mod recipe_load;
 pub mod write_path;

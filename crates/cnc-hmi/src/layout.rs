@@ -205,26 +205,37 @@ pub const EXIT_BUTTON_TAG: &str = "Çıkış";
 /// (TASK12).
 pub const OTOMATIK_BUTTON_TAG: &str = "Otomatik";
 
+/// Tag кнопки «Reçete Sayfası» (Button5) — переход на экран Reçete
+/// (TASK17: список рецептов, 3D-превью, загрузка «Makineye Yükle»).
+pub const RECETE_BUTTON_TAG: &str = "Reçete";
+
 /// Действие кнопки FormMain. Два действия: штатное завершение приложения
-/// (`AppExit::Success`) и переход на экран Otomatik (TASK12); действия
-/// остальных кнопок появятся в будущих тасках.
+/// (`AppExit::Success`), переход на экран Otomatik (TASK12) и переход на
+/// экран Reçete (TASK17); действия остальных кнопок появятся в будущих
+/// тасках.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainButtonAction {
     /// Закрыть окно и завершить приложение.
     Exit,
     /// Открыть экран «Otomatik Çalışma» (TASK12).
     OpenOtomatik,
+    /// Открыть экран «Reçete Sayfası» (TASK17).
+    OpenRecete,
 }
 
 /// Отображение Tag кнопки (VB Tag) в действие.
 /// Tag «Çıkış» → [`MainButtonAction::Exit`], тег «Otomatik» →
-/// [`MainButtonAction::OpenOtomatik`], все остальные теги (8 кнопок панели
-/// и языковые «1»/«2»/«3») → `None` — кнопка инертна (клик только логируется).
+/// [`MainButtonAction::OpenOtomatik`], тег «Reçete» →
+/// [`MainButtonAction::OpenRecete`], все остальные теги (7 кнопок панели
+/// и языковые «1»/«2»/«3») → `None` — кнопка инертна (клик только
+/// логируется).
 pub fn button_action(tag: &str) -> Option<MainButtonAction> {
     if tag == EXIT_BUTTON_TAG {
         Some(MainButtonAction::Exit)
     } else if tag == OTOMATIK_BUTTON_TAG {
         Some(MainButtonAction::OpenOtomatik)
+    } else if tag == RECETE_BUTTON_TAG {
+        Some(MainButtonAction::OpenRecete)
     } else {
         None
     }
@@ -410,11 +421,10 @@ mod tests {
 
     #[test]
     fn button_action_none_for_other_panel_tags() {
-        // Остальные 8 тегов панели — инертные кнопки (действие появится позже).
+        // Остальные 7 тегов панели — инертные кнопки (действие появится позже).
         for tag in [
             "Manuel",
             "Büküm Ayarları",
-            "Reçete",
             "Ayarlar",
             "Alarmlar",
             "İzleme",
@@ -423,6 +433,18 @@ mod tests {
         ] {
             assert_eq!(button_action(tag), None, "тег панели: {}", tag);
         }
+    }
+
+    #[test]
+    fn button_action_recete_opens_screen() {
+        // Tag «Reçete» (Button5, TASK17) — переход на экран Reçete.
+        assert_eq!(
+            button_action(RECETE_BUTTON_TAG),
+            Some(MainButtonAction::OpenRecete)
+        );
+        // Тег не совпадает с тегами выхода/Otomatik.
+        assert_ne!(RECETE_BUTTON_TAG, EXIT_BUTTON_TAG);
+        assert_ne!(RECETE_BUTTON_TAG, OTOMATIK_BUTTON_TAG);
     }
 
     #[test]

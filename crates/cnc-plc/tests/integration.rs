@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use cnc_plc::check::{run_check, CheckOptions};
 use cnc_plc::cip::{
-    build_read_chunked_request, build_read_tag_request, decode_bool32_mask, decode_int_slice,
-    decode_lreal_slice, decode_scalar_bool, decode_udint_slice, decode_word_slice,
-    encode_symbolic_segment, encode_tag_path, parse_cip_reply, read_bytes_chunked,
-    read_tag_element, read_tag_metadata, read_tag_scalar, write_tag, CipDataType, CipError,
+    build_read_chunked_request, build_read_tag_request, build_write_chunk_path, decode_bool32_mask,
+    decode_int_slice, decode_lreal_slice, decode_scalar_bool, decode_udint_slice,
+    decode_word_slice, encode_symbolic_segment, encode_tag_path, encode_write_tag_request_counted,
+    parse_cip_reply, parse_write_reply, read_bytes_chunked, read_tag_element, read_tag_metadata,
+    read_tag_scalar, write_bool32_mask, write_tag, write_tag_chunked, CipDataType, CipError,
     CipReply, WriteValue, DEFAULT_CHUNK_SIZE,
 };
 use cnc_plc::eip::EipClient;
@@ -779,4 +780,288 @@ fn poller_read_only_session_sends_no_write_requests() {
     assert!(poller.rtt().count >= 5, "poller must tick several times");
     assert_eq!(mock.write_requests(), 0, "read-only poller must not write");
     poller.shutdown();
+}
+
+// --- TASK17: чанковая запись 0x4D (стратегия A) против MockPlc ---
+
+/// Чанковый план записи: чанки по 488 B (61 LREAL, кратно 8), последний — остаток.
+fn write_chunk_plan(total_bytes: usize) -> Vec<(u32, usize)> {
+    const CHUNK: usize = 488;
+    let mut plan = Vec::new();
+    let mut offset = 0usize;
+    while offset < total_bytes {
+        let len = CHUNK.min(total_bytes - offset);
+        plan.push((offset as u32, len));
+        offset += CHUNK;
+    }
+    plan
+}
+
+/// Детерминированные LREAL-данные «программы» для теста записи.
+fn test_payload(count: usize) -> Vec<u8> {
+    (0..count)
+        .flat_map(|i| ((i as f64) * 0.125 + 1.0).to_le_bytes())
+        .collect()
+}
+
+fn accept_writes_mock() -> MockPlc {
+    MockPlc::start_with_options(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+        MockOptions {
+            accept_writes: true,
+            ..MockOptions::default()
+        },
+    )
+    .expect("mock start (accept_writes)")
+}
+
+#[test]
+fn chunked_write_bukum_data_readback_and_anchors() {
+    // План RECIPE_LOAD_FLOW §11.2: BukumData 8000 B = 16×488 + 1×192 (17 чанков).
+    let mock = accept_writes_mock();
+    let mut client = client_for(&mock);
+
+    let mut payload = test_payload(8000 / 8);
+    // Якорь SON-строки: BukumData[3][0] = 16.0 (opcode «конец программы»).
+    payload[3 * 20 * 8..3 * 20 * 8 + 8].copy_from_slice(&16.0f64.to_le_bytes());
+    let plan = write_chunk_plan(8000);
+    assert_eq!(plan.len(), 17);
+    assert_eq!(plan.last().unwrap(), &(7808, 192));
+
+    let mut confirmed = 0usize;
+    for (offset, len) in &plan {
+        let value = &payload[*offset as usize..*offset as usize + *len];
+        write_tag_chunked(&mut client, "BukumData", *offset, value).expect("chunk write");
+        // Read-back чанка (как в executor TASK17): сравнение байт-в-байт.
+        let request = build_read_chunked_request("BukumData", *offset, *len as u16);
+        let raw = client.send_rr_data(&request).expect("chunk read");
+        let reply = parse_cip_reply(&raw).expect("chunk reply");
+        assert_eq!(reply.data, value, "read-back чанка offset={offset}");
+        confirmed += 1;
+    }
+    assert_eq!(confirmed, 17);
+
+    // Полное чтение обратно совпадает с источником.
+    let read_back =
+        read_bytes_chunked(&mut client, "BukumData", 8000, DEFAULT_CHUNK_SIZE).expect("full read");
+    assert_eq!(read_back, payload);
+
+    // Якорь: BukumData[0][0] = 1.0 (точечное чтение поверх оверлея).
+    let reply = read_tag_element(&mut client, "BukumData", &[0, 0]).expect("anchor");
+    assert_eq!(
+        decode_lreal_slice(&reply.data).expect("decode"),
+        vec![1.0f64]
+    );
+    // Якорь: строка с SON (opcode 16 в тестовых данных).
+    let reply = read_tag_element(&mut client, "BukumData", &[3, 0]).expect("son anchor");
+    assert_eq!(
+        decode_lreal_slice(&reply.data).expect("decode"),
+        vec![16.0f64]
+    );
+
+    // Все 17 запросов засчитаны счётчиком записей.
+    assert_eq!(mock.write_requests(), 17);
+}
+
+#[test]
+fn chunked_write_settings_readback() {
+    // Settings 3200 B = 6×488 + 1×272 (7 чанков) — якорь Settings[9][0..3].
+    let mock = accept_writes_mock();
+    let mut client = client_for(&mock);
+
+    let payload = test_payload(3200 / 8);
+    let plan = write_chunk_plan(3200);
+    assert_eq!(plan.len(), 7);
+    assert_eq!(plan.last().unwrap(), &(2928, 272));
+
+    for (offset, len) in &plan {
+        let value = &payload[*offset as usize..*offset as usize + *len];
+        write_tag_chunked(&mut client, "Settings", *offset, value).expect("chunk write");
+    }
+    let read_back =
+        read_bytes_chunked(&mut client, "Settings", 3200, DEFAULT_CHUNK_SIZE).expect("full read");
+    assert_eq!(read_back, payload);
+
+    // Якорь Settings[9][0..3]: строка 9, cols 0..3.
+    for col in 0..4usize {
+        let reply = read_tag_element(&mut client, "Settings", &[9, col as u16]).expect("anchor");
+        let expected = f64::from_le_bytes(
+            payload[(9 * 20 + col) * 8..(9 * 20 + col) * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            decode_lreal_slice(&reply.data).expect("decode"),
+            vec![expected],
+            "Settings[9][{col}]"
+        );
+    }
+    assert_eq!(mock.write_requests(), 7);
+}
+
+#[test]
+fn selections_mask_write_readback() {
+    // Selections: маска u32 LE одним запросом (шаг 25 плана) + read-back.
+    let mock = accept_writes_mock();
+    let mut client = client_for(&mock);
+
+    let mask = 0x0000_01AEu32;
+    write_bool32_mask(&mut client, "Selections", mask).expect("mask write");
+    let reply = read_tag_scalar(&mut client, "Selections").expect("read back");
+    assert_eq!(
+        decode_bool32_mask(&reply.data).expect("decode"),
+        mask_bits(mask)
+    );
+    // Базовая маска мока (0x008002AE) заменена целиком.
+    assert_eq!(mock.write_requests(), 1);
+}
+
+fn mask_bits(mask: u32) -> [bool; 32] {
+    std::array::from_fn(|i| (mask >> i) & 1 != 0)
+}
+
+#[test]
+fn chunked_write_rejects_malformed_chunks() {
+    // Кривой чанк -> отказ (0x05), массив не меняется (тест «отказ -> стоп»).
+    let mock = accept_writes_mock();
+    let mut client = client_for(&mock);
+
+    let payload = test_payload(8000 / 8);
+
+    // 1. count не совпадает с chunk_len (count=1 при чанке 488 B).
+    let path = build_write_chunk_path("BukumData", 0, 488);
+    let request = encode_write_tag_request_counted(&path, CipDataType::Lreal, 1, &payload[..488]);
+    let raw = client.send_rr_data(&request).expect("send");
+    let err = parse_write_reply(&raw).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x05,
+                ..
+            }
+        ),
+        "ожидался 0x05: {err:?}"
+    );
+
+    // 2. Чанк за границей массива (offset 7992 + 16 > 8000).
+    let err =
+        write_tag_chunked(&mut client, "BukumData", 7992, &payload[..8000 - 7992 + 8]).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x05,
+                ..
+            }
+        ),
+        "ожидался 0x05: {err:?}"
+    );
+
+    // 3. Не-LREAL тип.
+    let path = build_write_chunk_path("BukumData", 0, 8);
+    let request = encode_write_tag_request_counted(&path, CipDataType::Int, 1, &[0u8; 8]);
+    let raw = client.send_rr_data(&request).expect("send");
+    let err = parse_write_reply(&raw).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x05,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // Массив не изменился: базовые значения на месте.
+    let read_back =
+        read_bytes_chunked(&mut client, "BukumData", 8000, DEFAULT_CHUNK_SIZE).expect("full read");
+    let base = test_payload(8000 / 8);
+    assert_eq!(read_back, base, "отказ не должен менять массив");
+    assert_eq!(mock.write_requests(), 3, "все 3 попытки засчитаны");
+}
+
+#[test]
+fn chunked_write_disabled_without_accept_writes() {
+    // Дефолт (accept_writes = false): чанковая запись -> 0x08 (как TASK13).
+    let mock = MockPlc::start().expect("mock start");
+    let mut client = client_for(&mock);
+    let err = write_tag_chunked(&mut client, "BukumData", 0, &[0u8; 488]).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x08,
+                ..
+            }
+        ),
+        "ожидался 0x08: {err:?}"
+    );
+}
+
+#[test]
+fn chunked_write_rejected_but_elementwise_accepted_with_fallback_option() {
+    // Сценарий «ПЛК отвергает offset-запись» (TASK17): reject_chunked_writes —
+    // чанковая запись 0x08, поэлементная принимается (обкатка стратегии B).
+    let mock = MockPlc::start_with_options(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+        MockOptions {
+            accept_writes: true,
+            reject_chunked_writes: true,
+            ..MockOptions::default()
+        },
+    )
+    .expect("mock start (reject chunked)");
+    let mut client = client_for(&mock);
+
+    // Чанк — отказ 0x08.
+    let err = write_tag_chunked(&mut client, "BukumData", 0, &[0u8; 488]).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x08,
+                ..
+            }
+        ),
+        "ожидался 0x08: {err:?}"
+    );
+
+    // Поэлементная запись BukumData[0][0] — принимается и эхоится.
+    write_tag(&mut client, "BukumData", &[0, 0], WriteValue::Lreal(42.0)).expect("element write");
+    let reply = read_tag_element(&mut client, "BukumData", &[0, 0]).expect("read back");
+    assert_eq!(
+        decode_lreal_slice(&reply.data).expect("decode"),
+        vec![42.0f64]
+    );
+}
+
+#[test]
+fn fault_after_writes_breaks_connection_mid_load() {
+    // Обрыв посреди записи (TASK17): fault_after_writes = 2 — после двух
+    // принятых чанковых записей соединение закрывается без ответа.
+    let mock = MockPlc::start_with_options(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+        MockOptions {
+            accept_writes: true,
+            fault_after_writes: Some(2),
+            ..MockOptions::default()
+        },
+    )
+    .expect("mock start (fault)");
+    let mut client = client_for(&mock);
+
+    let payload = test_payload(8000 / 8);
+    // Первый чанк принят.
+    write_tag_chunked(&mut client, "BukumData", 0, &payload[..488]).expect("chunk 1");
+    // Второй чанк принят (счётчик достиг лимита).
+    write_tag_chunked(&mut client, "BukumData", 488, &payload[488..976]).expect("chunk 2");
+    // Третий запрос — соединение закрыто: клиент получает ошибку транспорта
+    // (обрыв), а не CIP-статус.
+    let err = write_tag_chunked(&mut client, "BukumData", 976, &payload[976..1464]).unwrap_err();
+    assert!(
+        matches!(err, CipError::Transport(_)),
+        "ожидался обрыв транспорта: {err:?}"
+    );
 }

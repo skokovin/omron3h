@@ -354,6 +354,29 @@ impl WriteValue {
     }
 }
 
+/// Кодирует запрос записи тега (`0x4D`) с явным числом элементов.
+///
+/// Формат тот же, что [`encode_write_tag_request`], но слово после типа
+/// данных — [`count`]: для поэлементной записи = 1 ([`WRITE_ELEMENT_COUNT`]),
+/// для чанковой записи (TASK17, стратегия A) = `chunk_len / 8` LREAL:
+/// `[0x4D, path_words, path..., data_type u16 LE, count u16 LE, value...]`.
+#[must_use]
+pub fn encode_write_tag_request_counted(
+    path: &[u8],
+    data_type: CipDataType,
+    count: u16,
+    value: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(6 + path.len() + value.len());
+    buf.push(SERVICE_WRITE_TAG);
+    buf.push(path_size_words(path));
+    buf.extend_from_slice(path);
+    buf.extend_from_slice(&data_type.code().to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(value);
+    buf
+}
+
 /// Кодирует запрос записи тега (`0x4D`) байт-в-байт по формату PCAP
 /// (поэлементная запись):
 ///
@@ -369,14 +392,7 @@ impl WriteValue {
 /// ([`WRITE_ELEMENT_COUNT`]; поэлементная запись всегда = 1).
 #[must_use]
 pub fn encode_write_tag_request(path: &[u8], data_type: CipDataType, value: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(6 + path.len() + value.len());
-    buf.push(SERVICE_WRITE_TAG);
-    buf.push(path_size_words(path));
-    buf.extend_from_slice(path);
-    buf.extend_from_slice(&data_type.code().to_le_bytes());
-    buf.extend_from_slice(&WRITE_ELEMENT_COUNT.to_le_bytes());
-    buf.extend_from_slice(value);
-    buf
+    encode_write_tag_request_counted(path, data_type, WRITE_ELEMENT_COUNT, value)
 }
 
 /// Разбирает ответ на запись тега: успех — `CD 00 00 00` (4 байта:
@@ -405,6 +421,60 @@ pub fn write_tag(
 ) -> Result<(), CipError> {
     let path = encode_tag_path(name, indices);
     let request = encode_write_tag_request(&path, value.data_type(), &value.to_bytes());
+    let raw = client.send_rr_data(&request)?;
+    parse_write_reply(&raw)
+}
+
+// ---------------------------------------------------------------------------
+// Чанковая запись 0x4D (TASK17, стратегия A) и маска BOOL[32]
+// ---------------------------------------------------------------------------
+
+/// Строит CIP-путь чанковой записи: символьный сегмент + сегмент чанка
+/// `0x80 0x03` (тот же сегмент, что в чанковом чтении; формат записи —
+/// эмпирика MockPlc-стенда, RECIPE_LOAD_FLOW §11.2: PCAP дампа загрузки нет).
+#[must_use]
+pub fn build_write_chunk_path(name: &str, offset: u32, chunk_len: u16) -> Vec<u8> {
+    let mut path = encode_symbolic_segment(name);
+    path.extend_from_slice(&encode_chunk_segment(offset, chunk_len));
+    path
+}
+
+/// Чанковая запись LREAL-кускового массива (`0x4D` + сегмент `0x80 0x03`):
+/// `[path..., 0xCB 0x00, count u16 LE = data.len()/8, data...]`, где
+/// `data.len()` — байты чанка (кратно 8, записываются по смещению `offset`).
+///
+/// Ошибки: `data` пуста/не кратна 8/не помещается в u16 — [`CipError::InvalidFormat`];
+/// отказ ПЛК — [`CipError::Status`]; транспорт — [`CipError::Transport`].
+pub fn write_tag_chunked(
+    client: &mut EipClient,
+    name: &str,
+    offset: u32,
+    data: &[u8],
+) -> Result<(), CipError> {
+    if data.is_empty() || !data.len().is_multiple_of(8) {
+        return Err(CipError::InvalidFormat(format!(
+            "write_tag_chunked: {name}: размер чанка {} не кратен 8 или пуст",
+            data.len()
+        )));
+    }
+    let count = u16::try_from(data.len() / 8)
+        .map_err(|_| CipError::InvalidFormat("write_tag_chunked: чанк > 522120 B".to_owned()))?;
+    let chunk_len = u16::try_from(data.len())
+        .map_err(|_| CipError::InvalidFormat("write_tag_chunked: чанк > 65535 B".to_owned()))?;
+    let path = build_write_chunk_path(name, offset, chunk_len);
+    let request = encode_write_tag_request_counted(&path, CipDataType::Lreal, count, data);
+    let raw = client.send_rr_data(&request)?;
+    parse_write_reply(&raw)
+}
+
+/// Пишет маску `BOOL[32]` целиком (тег `Selections`, TASK17): заголовок
+/// `[0x4D, path_words, 0x91..., 0xC1 0x00, 0x01 0x00]` + 4 байта маски u32 LE
+/// (формат стенда: PCAP подтверждения записи маски не содержит — обкатка
+/// на MockPlc, см. RECIPE_LOAD_FLOW §11.2 шаг 25).
+pub fn write_bool32_mask(client: &mut EipClient, name: &str, mask: u32) -> Result<(), CipError> {
+    let path = encode_symbolic_segment(name);
+    let request =
+        encode_write_tag_request_counted(&path, CipDataType::Bool, 1, &mask.to_le_bytes());
     let raw = client.send_rr_data(&request)?;
     parse_write_reply(&raw)
 }
@@ -759,6 +829,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -933,6 +1004,102 @@ mod tests {
         assert_eq!(WriteValue::Bool(true).data_type(), CipDataType::Bool);
         assert_eq!(WriteValue::Int(0).data_type(), CipDataType::Int);
         assert_eq!(WriteValue::Lreal(0.0).data_type(), CipDataType::Lreal);
+    }
+
+    // --- TASK17: чанковая запись 0x4D + маска BOOL[32] ---
+
+    #[test]
+    fn build_write_chunk_path_exact_bytes() {
+        // Путь: 91 09 "BukumData" 00 + 80 03 <off u32 LE> <chunk u16 LE>.
+        let path = build_write_chunk_path("BukumData", 488, 488);
+        let mut expected = vec![0x91, 0x09];
+        expected.extend_from_slice(b"BukumData");
+        expected.push(0x00); // выравнивание нечётного имени
+        expected.extend_from_slice(&[0x80, 0x03, 0xE8, 0x01, 0x00, 0x00, 0xE8, 0x01]);
+        assert_eq!(path, expected);
+        assert_eq!(path.len(), 20);
+    }
+
+    #[test]
+    fn encode_write_chunk_request_exact_bytes() {
+        // Чанк 488 B = 61 LREAL: 4D <words> <path> CB00 3D00 <488 B>.
+        let data = vec![0xABu8; 488];
+        let path = build_write_chunk_path("BukumData", 0, 488);
+        let request = encode_write_tag_request_counted(&path, CipDataType::Lreal, 61, &data);
+        // Заголовок: сервис + path_words + путь (20 B) + тип + count.
+        assert_eq!(request[0], 0x4D);
+        assert_eq!(usize::from(request[1]) * 2, path.len());
+        assert_eq!(&request[2..2 + path.len()], path.as_slice());
+        let tail = &request[2 + path.len()..];
+        assert_eq!(&tail[0..2], &0x00CBu16.to_le_bytes()); // LREAL
+        assert_eq!(&tail[2..4], &61u16.to_le_bytes()); // 61 элемент
+        assert_eq!(&tail[4..], data.as_slice());
+        assert_eq!(request.len(), 2 + path.len() + 4 + 488);
+    }
+
+    #[test]
+    fn encode_write_bool32_mask_exact_bytes() {
+        // Selections: 4D <words=6> 91 0A "Selections" C100 0100 <mask u32 LE>
+        // (2 + 12 путь + 2 тип + 2 count + 4 маска = 22 B).
+        let mask = 0x0080_02AEu32;
+        let path = encode_symbolic_segment("Selections");
+        let request =
+            encode_write_tag_request_counted(&path, CipDataType::Bool, 1, &mask.to_le_bytes());
+        let mut expected = vec![0x4D, 0x06, 0x91, 0x0A];
+        expected.extend_from_slice(b"Selections");
+        expected.extend_from_slice(&[0xC1, 0x00, 0x01, 0x00]);
+        expected.extend_from_slice(&mask.to_le_bytes());
+        assert_eq!(request, expected);
+        assert_eq!(request.len(), 22);
+    }
+
+    #[test]
+    fn write_chunked_rejects_bad_sizes() {
+        // Пустой чанк / не кратный 8 — InvalidFormat ДО отправки запроса.
+        // Скриптовый сервер без RegisterSession (как в тестах чтения):
+        // send_rr_data работает и с session_handle = 0.
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&received);
+        let addr = spawn_scripted_server(move |_ctx, _cip| {
+            flag.store(true, Ordering::SeqCst);
+            send_rr_response(_ctx, &[0xCD, 0x00, 0x00, 0x00])
+        });
+        let mut client = EipClient::connect(addr).expect("connect");
+
+        let err = write_tag_chunked(&mut client, "BukumData", 0, &[]).unwrap_err();
+        assert!(matches!(err, CipError::InvalidFormat(_)), "{err:?}");
+        let err = write_tag_chunked(&mut client, "BukumData", 0, &[0u8; 492]).unwrap_err();
+        assert!(matches!(err, CipError::InvalidFormat(_)), "{err:?}");
+        assert!(!received.load(Ordering::SeqCst), "запрос не должен уходить");
+    }
+
+    #[test]
+    fn write_chunked_and_mask_over_loopback() {
+        // Чанковая запись и маска BOOL[32] доходят до сервера байт-в-байт.
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink = std::sync::Arc::clone(&received);
+        let addr = spawn_scripted_server(move |ctx, cip| {
+            sink.lock().expect("lock").push(cip.to_vec());
+            send_rr_response(ctx, &[0xCD, 0x00, 0x00, 0x00])
+        });
+        let mut client = EipClient::connect(addr).expect("connect");
+
+        let data = vec![7u8; 488];
+        write_tag_chunked(&mut client, "BukumData", 488, &data).expect("chunk write");
+        write_bool32_mask(&mut client, "Selections", 0x0080_02AE).expect("mask write");
+
+        let captured = received.lock().expect("lock");
+        assert_eq!(captured.len(), 2);
+        // Чанк: 4D <words> <путь 20 B> CB00 3D00 <488 B>.
+        let chunk = &captured[0];
+        assert_eq!(chunk[0], 0x4D);
+        assert_eq!(usize::from(chunk[1]) * 2, 20);
+        assert_eq!(&chunk[2 + 20..2 + 20 + 4], &[0xCB, 0x00, 0x3D, 0x00]);
+        assert_eq!(&chunk[2 + 20 + 4..], data.as_slice());
+        // Маска: 4D 06 91 0A "Selections" C100 0100 <mask>.
+        assert_eq!(&captured[1][..6], &[0x4D, 0x06, 0x91, 0x0A, b'S', b'e']);
+        assert_eq!(&captured[1][14..18], &[0xC1, 0x00, 0x01, 0x00]);
+        assert_eq!(&captured[1][18..22], &0x0080_02AEu32.to_le_bytes());
     }
 
     #[test]
