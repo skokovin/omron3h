@@ -24,6 +24,19 @@
 //! Данные массивов детерминированы: `values[i] = i * 0.125 + 1.0`
 //! (`BukumData[0][0]` по формуле и так равен `1.0`), плюс overrides значений
 //! из живого `probe_log` для `[0][0]` массивов и скаляров.
+//!
+//! Динамический сценарий (`MockOptions.dynamic`, TASK11): значения меняются
+//! от номера обработанного запроса по детерминированному расписанию (БЕЗ
+//! wall-clock — два прогона с одинаковой последовательностью запросов дают
+//! одинаковые ответы):
+//! - `AktifAdim` — шаг `0..12`, каждый N-й запрос (N — опция, деф. 5);
+//! - `AxisStatus[a][0..2]` — плавные колебания (синус от номера запроса,
+//!   амплитуда/период — опции); строка 9: `(9,4)` — счётчик шагов, `(9,5)` —
+//!   «время цикла», `(9,1)` — статус;
+//! - `Selections` — биты 0..2 (`Selections[0..2]`) переключаются каждые M
+//!   запросов (M — опция);
+//! - `Adim_Bukum` — чередование по шагам `AktifAdim`;
+//! - `BukumData` — НЕ меняется (программа статична, как на станке).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -93,6 +106,11 @@ const METADATA_NN: &[(&str, u16)] = &[
 
 /// Значение `Selections` из живого ПЛК (PCAP: `AE 02 80 00` = `0x008002AE`).
 const SELECTIONS_MASK: u32 = 0x0080_02AE;
+/// Биты 0..2 маски `Selections` — выборы программ `[0..2]` (переключаются
+/// в динамическом сценарии каждые `selections_toggle_every` запросов).
+const SELECTIONS_TOGGLE_MASK: u32 = 0b0000_0111;
+/// Число шагов `AktifAdim`: `0..12` включительно (13 состояний).
+const AKTIF_ADIM_STEPS: u32 = 13;
 /// `ParSelections`/`ManualAxis` в PCAP как скаляры не читались —
 /// детерминированные заглушки для тестов.
 const PAR_SELECTIONS_MASK: u32 = 0x0000_0007;
@@ -106,6 +124,19 @@ pub struct MockOptions {
     pub require_metadata: bool,
     /// Размеры `ManualSettings` (строки, столбцы); дефолт `32×5` = 1280 B.
     pub manual_settings_dims: (usize, usize),
+    /// Динамический сценарий (TASK11): значения меняются от номера
+    /// обработанного запроса по детерминированному расписанию (без
+    /// wall-clock). Дефолт `false` — статические значения из PCAP.
+    pub dynamic: bool,
+    /// `AktifAdim` шагает каждый N-й запрос (дефолт 5).
+    pub aktif_adim_every: usize,
+    /// Амплитуда колебаний `AxisStatus` (в единицах LREAL).
+    pub axis_oscillation_amplitude: f64,
+    /// Период колебаний `AxisStatus` в запросах (дефолт 20).
+    pub axis_oscillation_period: u64,
+    /// `Selections[0..2]` (биты 0..2 маски `BOOL[32]`) переключаются каждые
+    /// M запросов (дефолт 8).
+    pub selections_toggle_every: usize,
 }
 
 impl Default for MockOptions {
@@ -113,6 +144,11 @@ impl Default for MockOptions {
         Self {
             require_metadata: false,
             manual_settings_dims: (MANUAL_SETTINGS_DEFAULT_ROWS, MANUAL_SETTINGS_DEFAULT_COLS),
+            dynamic: false,
+            aktif_adim_every: 5,
+            axis_oscillation_amplitude: 25.0,
+            axis_oscillation_period: 20,
+            selections_toggle_every: 8,
         }
     }
 }
@@ -302,6 +338,88 @@ fn build_db(manual_dims: (usize, usize)) -> MockDb {
     }
 }
 
+// --- Динамический сценарий (TASK11) ---
+//
+// Все значения зависят только от номера обрабатываемого запроса (`request`)
+// — без wall-clock: два прогона с одинаковой последовательностью запросов
+// дают одинаковые ответы (воспроизводимость проверяется тестами).
+
+/// Номер завершённого шага `AktifAdim` для запроса `request`: шаг
+/// инкрементируется каждые `aktif_adim_every` запросов.
+fn dynamic_step(request: u32, options: &MockOptions) -> u32 {
+    let every = options.aktif_adim_every.clamp(1, u32::MAX as usize) as u32;
+    request / every
+}
+
+/// `AktifAdim`: шаг `0..12`, каждый N-й запрос.
+fn dynamic_aktif_adim(request: u32, options: &MockOptions) -> i16 {
+    (dynamic_step(request, options) % AKTIF_ADIM_STEPS) as i16
+}
+
+/// `Adim_Bukum`: чередование по шагам `AktifAdim`.
+fn dynamic_adim_bukum(request: u32, options: &MockOptions) -> bool {
+    dynamic_step(request, options) % 2 == 1
+}
+
+/// `Selections`: биты 0..2 (`Selections[0..2]`) переключаются каждые
+/// `selections_toggle_every` запросов; остальные биты маски сохраняются
+/// (как в PCAP).
+fn dynamic_selections_mask(request: u32, options: &MockOptions) -> u32 {
+    let every = options.selections_toggle_every.clamp(1, u32::MAX as usize) as u32;
+    if (request / every).is_multiple_of(2) {
+        SELECTIONS_MASK
+    } else {
+        SELECTIONS_MASK ^ SELECTIONS_TOGGLE_MASK
+    }
+}
+
+/// Ячейка `AxisStatus[row][col]` в динамическом сценарии:
+/// - столбцы 0..2 всех строк — плавные колебания
+///   `base + amplitude * sin(2π·request/period + φ)`, φ зависит от ячейки
+///   (оси движутся вразнобой);
+/// - строка 9: `(9,1)` — статус (меняется с шагом), `(9,4)` — счётчик шагов
+///   (+1 каждые `aktif_adim_every` запросов), `(9,5)` — «время цикла»
+///   (30 с на шаг, замыкается после 13 шагов).
+fn dynamic_axis_cell(
+    request: u32,
+    row: usize,
+    col: usize,
+    base: f64,
+    options: &MockOptions,
+) -> f64 {
+    if row == 9 {
+        match col {
+            1 => return (dynamic_step(request, options) % 3) as f64,
+            4 => return dynamic_step(request, options) as f64,
+            5 => return ((dynamic_step(request, options) % AKTIF_ADIM_STEPS) + 1) as f64 * 30.0,
+            _ => {}
+        }
+    }
+    if col < 3 {
+        let period = options.axis_oscillation_period.clamp(1, u32::MAX as u64) as f64;
+        let phase = (row * AXIS_STATUS_COLS + col) as f64 * 0.35;
+        let angle = std::f64::consts::TAU * request as f64 / period + phase;
+        base + options.axis_oscillation_amplitude * angle.sin()
+    } else {
+        base
+    }
+}
+
+/// Весь массив `AxisStatus` (10×10 LREAL, row-major) в динамическом
+/// сценарии: ячейки `[a][0..2]` и строка 9 — по [`dynamic_axis_cell`],
+/// остальные — статический base.
+fn dynamic_axis_status_bytes(request: u32, base: &[u8], options: &MockOptions) -> Vec<u8> {
+    let mut out = Vec::with_capacity(base.len());
+    for (idx, cell) in base.as_chunks::<8>().0.iter().enumerate() {
+        let row = idx / AXIS_STATUS_COLS;
+        let col = idx % AXIS_STATUS_COLS;
+        let base_value = f64::from_le_bytes(*cell);
+        let value = dynamic_axis_cell(request, row, col, base_value, options);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
 /// Разобранный CIP-путь запроса `0x4C`.
 #[derive(Debug, Default)]
 struct CipPath {
@@ -389,18 +507,28 @@ fn cip_read_reply(data_type: u16, data: &[u8]) -> Vec<u8> {
 ///
 /// `probed` — теги, для которых в текущем соединении уже прочитан `0x4B`
 /// (используется только при `options.require_metadata`).
+/// `request_counter` — счётчик обработанных запросов имитатора (общий для
+/// всех соединений); учитывается только при `options.dynamic`.
 fn handle_cip_request(
     cip: &[u8],
     db: &MockDb,
     options: &MockOptions,
     probed: &mut HashSet<String>,
+    request_counter: &AtomicU32,
 ) -> Vec<u8> {
     if cip.is_empty() {
         return cip_status_reply(0x00, ST_PATH_DESTINATION_UNKNOWN);
     }
+    // Номер обрабатываемого запроса (динамический сценарий): значение до
+    // инкремента; в статическом режиме счётчик не используется.
+    let request = if options.dynamic {
+        request_counter.fetch_add(1, Ordering::SeqCst)
+    } else {
+        0
+    };
     match cip[0] {
         SVC_READ_TAG_METADATA => handle_metadata(cip),
-        SVC_READ_TAG => handle_read_tag(cip, db, options, probed),
+        SVC_READ_TAG => handle_read_tag(cip, db, options, probed, request),
         SVC_READ_FRAGMENTED => {
             // NX102 rev 2.9: Read Tag Fragmented не поддерживается.
             cip_status_reply(SVC_READ_FRAGMENTED, ST_SERVICE_NOT_SUPPORTED)
@@ -452,6 +580,7 @@ fn handle_read_tag(
     db: &MockDb,
     options: &MockOptions,
     probed: &mut HashSet<String>,
+    request: u32,
 ) -> Vec<u8> {
     if cip.len() < 2 {
         return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
@@ -476,11 +605,11 @@ fn handle_read_tag(
     }
 
     if let Some((offset, chunk_len)) = path.chunk {
-        handle_chunk_read(&name, offset, chunk_len, db, options, probed)
+        handle_chunk_read(&name, offset, chunk_len, db, options, probed, request)
     } else if path.indices.is_empty() {
-        handle_scalar_or_bool32(&name, db)
+        handle_scalar_or_bool32(&name, db, options, request)
     } else {
-        handle_element_read(&name, &path.indices, db)
+        handle_element_read(&name, &path.indices, db, options, request)
     }
 }
 
@@ -492,6 +621,7 @@ fn handle_chunk_read(
     db: &MockDb,
     options: &MockOptions,
     probed: &mut HashSet<String>,
+    request: u32,
 ) -> Vec<u8> {
     if options.require_metadata && !probed.contains(name) {
         // Чанк без предшествующего 0x4B для этого тега в текущем соединении.
@@ -507,11 +637,23 @@ fn handle_chunk_read(
         return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
     }
     // data_type присутствует во ВСЕХ чанках (включая continuation) — TASK1.
+    if options.dynamic && name == TAG_AXIS_STATUS {
+        // Динамический сценарий: `AxisStatus` пересобирается от номера
+        // запроса; нарезка та же (чанк может резать LREAL посередине).
+        let dynamic = dynamic_axis_status_bytes(request, bytes, options);
+        return cip_read_reply(DT_LREAL, &dynamic[start..end]);
+    }
     cip_read_reply(DT_LREAL, &bytes[start..end])
 }
 
 /// Точечное чтение `[i][j]` 2D-массива; границы -> `0x05`.
-fn handle_element_read(name: &str, indices: &[u16], db: &MockDb) -> Vec<u8> {
+fn handle_element_read(
+    name: &str,
+    indices: &[u16],
+    db: &MockDb,
+    options: &MockOptions,
+    request: u32,
+) -> Vec<u8> {
     let (rows, cols) = match db.dims.get(name) {
         Some(d) => *d,
         None => return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN),
@@ -526,14 +668,35 @@ fn handle_element_read(name: &str, indices: &[u16], db: &MockDb) -> Vec<u8> {
     }
     let bytes = &db.arrays[name];
     let start = (i * cols + j) * 8;
+    if options.dynamic && name == TAG_AXIS_STATUS {
+        let dynamic = dynamic_axis_status_bytes(request, bytes, options);
+        return cip_read_reply(DT_LREAL, &dynamic[start..start + 8]);
+    }
     cip_read_reply(DT_LREAL, &bytes[start..start + 8])
 }
 
 /// Чтение без индексов: `BOOL[32]` / скаляры; 2D-массив без индексов -> `0x11`.
-fn handle_scalar_or_bool32(name: &str, db: &MockDb) -> Vec<u8> {
+fn handle_scalar_or_bool32(
+    name: &str,
+    db: &MockDb,
+    options: &MockOptions,
+    request: u32,
+) -> Vec<u8> {
     if db.dims.contains_key(name) {
         // 2D-массив без индексов.
         return cip_status_reply(SVC_READ_TAG, ST_INVALID_2D_NO_INDICES);
+    }
+    if options.dynamic {
+        // Динамический сценарий: расписание от номера запроса.
+        let scalar = match name {
+            TAG_AKTIF_ADIM => Some(Scalar::Int(dynamic_aktif_adim(request, options))),
+            TAG_ADIM_BUKUM => Some(Scalar::Bool(dynamic_adim_bukum(request, options))),
+            TAG_SELECTIONS => Some(Scalar::Bool32(dynamic_selections_mask(request, options))),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
+            return cip_read_reply(scalar.data_type(), &scalar.data());
+        }
     }
     match db.scalars.get(name) {
         Some(scalar) => cip_read_reply(scalar.data_type(), &scalar.data()),
@@ -607,6 +770,7 @@ fn serve_connection(
     options: &MockOptions,
     session_counter: &AtomicU32,
     shutdown: &AtomicBool,
+    request_counter: &AtomicU32,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     // Теги, для которых в этом соединении прочитан 0x4B (require_metadata).
@@ -670,7 +834,7 @@ fn serve_connection(
                         probed.insert(String::from_utf8_lossy(&cip[8..8 + name_len]).into_owned());
                     }
                 }
-                let cip_reply = handle_cip_request(cip, db, options, &mut probed);
+                let cip_reply = handle_cip_request(cip, db, options, &mut probed, request_counter);
                 let frame = send_rr_frame(session, ctx, &cip_reply);
                 if stream.write_all(&frame).is_err() {
                     return;
@@ -722,6 +886,9 @@ impl MockPlc {
         let session_counter = Arc::new(AtomicU32::new(0x0001_0000));
         let db = Arc::new(build_db(options.manual_settings_dims));
         let options = Arc::new(options);
+        // Счётчик обработанных запросов (динамический сценарий): общий для
+        // всех соединений имитатора.
+        let request_counter = AtomicU32::new(0);
 
         let shutdown_bg = Arc::clone(&shutdown);
         let handle = thread::Builder::new()
@@ -736,7 +903,14 @@ impl MockPlc {
                             let flag = Arc::clone(&shutdown_bg);
                             // Соединение обрабатываем в текущем потоке: тесты
                             // работают с одним-двумя клиентами последовательно.
-                            serve_connection(stream, &db, &options, &counter, &flag);
+                            serve_connection(
+                                stream,
+                                &db,
+                                &options,
+                                &counter,
+                                &flag,
+                                &request_counter,
+                            );
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10));
@@ -783,6 +957,7 @@ impl Drop for MockPlc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cip::{build_read_tag_request, encode_symbolic_segment};
 
     #[test]
     fn lreal_array_formula_and_override() {
@@ -898,5 +1073,133 @@ mod tests {
         assert_eq!(&reply[0..4], &[0xCC, 0x00, 0x00, 0x00]);
         assert_eq!(&reply[4..6], &DT_LREAL.to_le_bytes());
         assert_eq!(reply.len(), 14);
+    }
+
+    // --- Динамический сценарий (TASK11) ---
+
+    /// Сравнение f64 с допуском (без `==`/`!=` у float).
+    fn approx_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn dynamic_schedule_is_deterministic() {
+        let options = MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        };
+
+        // AktifAdim: шаг каждый 5-й запрос; последовательность при 20
+        // запросах повторяема (два вычисления совпадают).
+        let first: Vec<i16> = (0..20).map(|n| dynamic_aktif_adim(n, &options)).collect();
+        let second: Vec<i16> = (0..20).map(|n| dynamic_aktif_adim(n, &options)).collect();
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3]
+        );
+
+        // Adim_Bukum чередуется по шагам.
+        assert!(!dynamic_adim_bukum(0, &options));
+        assert!(dynamic_adim_bukum(5, &options));
+        assert!(!dynamic_adim_bukum(10, &options));
+        assert!(dynamic_adim_bukum(15, &options));
+
+        // Selections: биты 0..2 переключаются каждые 8 запросов, остальные
+        // биты маски сохраняются.
+        assert_eq!(dynamic_selections_mask(0, &options), SELECTIONS_MASK);
+        assert_eq!(dynamic_selections_mask(7, &options), SELECTIONS_MASK);
+        assert_eq!(
+            dynamic_selections_mask(8, &options),
+            SELECTIONS_MASK ^ SELECTIONS_TOGGLE_MASK
+        );
+        assert_eq!(dynamic_selections_mask(16, &options), SELECTIONS_MASK);
+        assert_eq!(
+            dynamic_selections_mask(8, &options) & !SELECTIONS_TOGGLE_MASK,
+            SELECTIONS_MASK & !SELECTIONS_TOGGLE_MASK
+        );
+    }
+
+    #[test]
+    fn dynamic_axis_cells_row9_and_oscillation() {
+        let options = MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        };
+
+        // (9,4) — счётчик шагов: +1 каждые 5 запросов.
+        assert!(approx_eq(dynamic_axis_cell(0, 9, 4, 0.0, &options), 0.0));
+        assert!(approx_eq(dynamic_axis_cell(4, 9, 4, 0.0, &options), 0.0));
+        assert!(approx_eq(dynamic_axis_cell(5, 9, 4, 0.0, &options), 1.0));
+        assert!(approx_eq(dynamic_axis_cell(19, 9, 4, 0.0, &options), 3.0));
+
+        // (9,5) — «время цикла»: 30 с на шаг.
+        assert!(approx_eq(dynamic_axis_cell(0, 9, 5, 0.0, &options), 30.0));
+        assert!(approx_eq(dynamic_axis_cell(5, 9, 5, 0.0, &options), 60.0));
+
+        // (9,1) — статус: меняется с шагом.
+        assert!(approx_eq(dynamic_axis_cell(0, 9, 1, 0.0, &options), 0.0));
+        assert!(approx_eq(dynamic_axis_cell(5, 9, 1, 0.0, &options), 1.0));
+
+        // Столбцы 0..2 (кроме (9,1)) — плавные колебания в пределах
+        // base ± амплитуда; соседние запросы дают разные значения.
+        let cell = dynamic_axis_cell(7, 3, 1, 100.0, &options);
+        assert!((cell - 100.0).abs() <= options.axis_oscillation_amplitude + 1e-9);
+        let next = dynamic_axis_cell(8, 3, 1, 100.0, &options);
+        assert!((cell - next).abs() > 1e-9);
+
+        // Столбец 3 — статический base (вне диапазона 0..2).
+        assert!(approx_eq(
+            dynamic_axis_cell(7, 3, 3, 100.0, &options),
+            100.0
+        ));
+    }
+
+    #[test]
+    fn dynamic_axis_status_bytes_shape() {
+        let options = MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let base = &db.arrays[TAG_AXIS_STATUS];
+
+        let bytes = dynamic_axis_status_bytes(11, base, &options);
+        assert_eq!(bytes.len(), base.len());
+        // Детерминизм: тот же запрос -> те же байты.
+        assert_eq!(bytes, dynamic_axis_status_bytes(11, base, &options));
+        // Ячейка (3,5): столбец 3 — статический base.
+        let idx = 3 * AXIS_STATUS_COLS + 5;
+        assert_eq!(&bytes[idx * 8..idx * 8 + 8], &base[idx * 8..idx * 8 + 8]);
+        // Ячейка (0,0): колебания — отличаются от base.
+        assert_ne!(&bytes[0..8], &base[0..8]);
+    }
+
+    #[test]
+    fn dynamic_handler_sequence_reproducible() {
+        // Два независимых эмулятора (db + счётчик) с одной последовательностью
+        // из 20 запросов AktifAdim -> идентичные CIP-ответы.
+        let options = MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let request = build_read_tag_request(&encode_symbolic_segment(TAG_AKTIF_ADIM), 1);
+        let run = || {
+            let counter = AtomicU32::new(0);
+            let mut probed = HashSet::new();
+            (0..20)
+                .map(|_| handle_cip_request(&request, &db, &options, &mut probed, &counter))
+                .collect::<Vec<_>>()
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+
+        // Последовательность действительно динамическая: первый запрос даёт
+        // шаг 0, последний (n = 19) — шаг 3.
+        let step = |reply: &[u8]| i16::from_le_bytes([reply[6], reply[7]]);
+        assert_eq!(step(&first[0]), 0);
+        assert_eq!(step(&first[19]), 3);
     }
 }

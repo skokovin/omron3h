@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use cnc_plc::check::{run_check, CheckOptions};
 use cnc_plc::cip::{
-    build_read_tag_request, decode_bool32_mask, decode_int_slice, decode_lreal_slice,
-    decode_scalar_bool, decode_udint_slice, decode_word_slice, encode_tag_path, parse_cip_reply,
-    read_bytes_chunked, read_tag_element, read_tag_metadata, read_tag_scalar, CipDataType,
-    CipError, DEFAULT_CHUNK_SIZE,
+    build_read_chunked_request, build_read_tag_request, decode_bool32_mask, decode_int_slice,
+    decode_lreal_slice, decode_scalar_bool, decode_udint_slice, decode_word_slice,
+    encode_symbolic_segment, encode_tag_path, parse_cip_reply, read_bytes_chunked,
+    read_tag_element, read_tag_metadata, read_tag_scalar, CipDataType, CipError, CipReply,
+    DEFAULT_CHUNK_SIZE,
 };
 use cnc_plc::eip::EipClient;
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
@@ -515,4 +516,113 @@ fn run_check_retry_after_metadata_when_required() {
         "boundaries: {:?}",
         report.boundaries
     );
+}
+
+// --- TASK11: динамический сценарий MockPlc ---
+
+#[test]
+fn dynamic_mockplc_poller_snapshots_diverge() {
+    let mock = MockPlc::start_with_options(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+        MockOptions {
+            dynamic: true,
+            ..MockOptions::default()
+        },
+    )
+    .expect("mock start (dynamic)");
+
+    let config = PlcConfig {
+        ip: "127.0.0.1".to_owned(),
+        port: mock.addr().port(),
+        connect_timeout: Duration::from_secs(1),
+        io_timeout: Duration::from_secs(1),
+        ..PlcConfig::default()
+    };
+    let poller = PlcPoller::start(config).expect("poller start");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            matches!(poller.status(), PlcStatus::Connected { .. })
+        }),
+        "poller did not connect"
+    );
+    poller.set_screen(PollScreen::Auto);
+
+    // Первый снимок: заполнен быстрый цикл (AxisStatus + AktifAdim).
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let snap = poller.snapshot();
+            snap.axis_status.is_some() && snap.aktif_adim.is_some()
+        }),
+        "first snapshot not filled"
+    );
+    let first = poller.snapshot();
+    let first_step = first.aktif_adim.expect("aktif_adim present");
+
+    // Через несколько опросов расписание должно сдвинуться (шаг AktifAdim
+    // меняется каждые 5 запросов, быстрый цикл — ~4 запроса за тик).
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            poller
+                .snapshot()
+                .aktif_adim
+                .is_some_and(|v| v != first_step)
+        }),
+        "dynamic schedule did not advance"
+    );
+    let second = poller.snapshot();
+
+    // «Анимационные» данные текут по настоящему loopback-сокету: шаг
+    // сдвинулся, ось изменилась.
+    assert_ne!(second.aktif_adim, first.aktif_adim);
+    assert_ne!(second.axis_status, first.axis_status);
+    poller.shutdown();
+}
+
+#[test]
+fn dynamic_mockplc_two_runs_same_request_sequence() {
+    // Одна последовательность запросов (скаляры быстрого цикла + ячейки
+    // массивов) отправляется двум свежим эмуляторам: ответы должны
+    // совпадать (детерминизм расписания, без wall-clock).
+    let requests: Vec<Vec<u8>> = vec![
+        build_read_tag_request(&encode_symbolic_segment("AktifAdim"), 1),
+        build_read_tag_request(&encode_symbolic_segment("Adim_Bukum"), 1),
+        build_read_tag_request(&encode_symbolic_segment("Selections"), 1),
+        build_read_chunked_request("AxisStatus", 0, 492),
+        build_read_chunked_request("AxisStatus", 492, 308),
+        build_read_tag_request(&encode_tag_path("AxisStatus", &[9, 4]), 1),
+        build_read_chunked_request("BukumData", 0, 492),
+        build_read_tag_request(&encode_symbolic_segment("AktifAdim"), 1),
+    ];
+
+    let run = |dynamic: bool| -> anyhow::Result<Vec<CipReply>> {
+        let mock = MockPlc::start_with_options(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+            MockOptions {
+                dynamic,
+                ..MockOptions::default()
+            },
+        )?;
+        let mut client = client_for(&mock);
+        let mut replies = Vec::new();
+        for request in &requests {
+            let raw = client.send_rr_data(request)?;
+            replies.push(parse_cip_reply(&raw)?);
+        }
+        Ok(replies) // mock останавливается по Drop
+    };
+
+    let dynamic_a = run(true).expect("run A");
+    let dynamic_b = run(true).expect("run B");
+    assert_eq!(dynamic_a, dynamic_b);
+
+    // Санити: в динамическом режиме AktifAdim действительно меняется внутри
+    // последовательности (запрос 0 -> шаг 0, запрос 7 -> шаг 1) и отличается
+    // от статического режима.
+    let first_step = decode_int_slice(&dynamic_a[0].data).unwrap()[0];
+    let last_step = decode_int_slice(&dynamic_a[7].data).unwrap()[0];
+    assert_eq!(first_step, 0);
+    assert_eq!(last_step, 1);
+
+    let static_run = run(false).expect("static run");
+    assert_ne!(dynamic_a, static_run);
 }
