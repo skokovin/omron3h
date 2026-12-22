@@ -1,13 +1,23 @@
-//! CIP (Common Industrial Protocol): адресация тегов NX102-1200 и сервисы чтения.
+//! CIP (Common Industrial Protocol): адресация тегов NX102-1200, сервисы
+//! чтения и (с TASK15) коды записи.
 //!
 //! Порт из `omron_test/src/cip.rs` с изменениями TASK1:
 //! - добавлен сегмент `0x80 0x03` (чанковое чтение со смещением) и
 //!   [`read_bytes_chunked`];
 //! - добавлен сервис метаданных тега `0x4B` ([`read_tag_metadata`]);
-//! - **строго READ-ONLY**: нет кодов записи (`0x4D`/`0x53`) и нет мёртвого
-//!   Read Tag Fragmented (`0x52` — NX102 rev 2.9 отвечает статусом `0x08`
-//!   Service not supported, чанки идут через `0x4C + 80 03`);
+//! - мёртвый Read Tag Fragmented (`0x52` — NX102 rev 2.9 отвечает статусом
+//!   `0x08` Service not supported, чанки идут через `0x4C + 80 03`);
 //! - коды типов дополнены `Udint (0x00C8)` и `Word (0x00D2)` (живой probe_log).
+//!
+//! Запись (TASK15, по явному разрешению таска; правило 8 `AGENTS.md`
+//! соблюдается — поллер [`crate::poller`] остаётся строго READ-ONLY):
+//! - сервис Write Tag `0x4D` — [`encode_write_tag_request`]/[`parse_write_reply`]/
+//!   [`write_tag`], поэлементный (формат подтверждён PCAP: заголовок
+//!   `[0x4D, path_words, path, data_type u16 LE, 0x0001 u16 LE, value]`,
+//!   ответ `CD 00 00 00`);
+//! - запись в mock-plc включается только опцией `accept_writes`
+//!   ([`crate::mock_plc::MockOptions`], дефолт `false` — старое поведение
+//!   отвержения `0x08` сохранено).
 //!
 //! Все многобайтные поля — little-endian. Сегменты CIP-пути:
 //! - `0x91` — ANSI Extended Symbolic: `[0x91, len, ascii..., 0x00 если len нечётно]`;
@@ -28,6 +38,13 @@ use thiserror::Error;
 pub const SERVICE_READ_TAG: u8 = 0x4C;
 /// Код сервиса CIP: Read Tag Metadata (Omron; запрос `4B 02 20 6A 24 00 ...`).
 pub const SERVICE_READ_TAG_METADATA: u8 = 0x4B;
+/// Код сервиса CIP: Write Tag (поэлементная запись; TASK15, формат PCAP).
+pub const SERVICE_WRITE_TAG: u8 = 0x4D;
+/// Код ответа на запись (сервис | `0x80`): `CD`.
+pub const SERVICE_WRITE_TAG_REPLY: u8 = 0xCD;
+/// Число записываемых элементов в поэлементной записи (PCAP: слово `01 00`
+/// после типа данных во всех записях дампа).
+pub const WRITE_ELEMENT_COUNT: u16 = 1;
 
 /// Код общего статуса CIP: успех.
 pub const STATUS_SUCCESS: u8 = 0x00;
@@ -293,6 +310,103 @@ pub fn build_read_tag_metadata_request(name: &str) -> Vec<u8> {
     buf.extend_from_slice(&name_len.to_le_bytes());
     buf.extend_from_slice(name.as_bytes());
     buf
+}
+
+// ---------------------------------------------------------------------------
+// Запись тега (0x4D) — TASK15
+// ---------------------------------------------------------------------------
+
+/// Значение для поэлементной записи тега (типы PCAP: BOOL `C1`, INT `C3`,
+/// LREAL `CB`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WriteValue {
+    /// BOOL (`Adim_Bukum`, элементы `Selections`): на проводе — 2 байта.
+    Bool(bool),
+    /// INT (i16 LE).
+    Int(i16),
+    /// LREAL (f64 LE).
+    Lreal(f64),
+}
+
+impl WriteValue {
+    /// Код типа данных CIP для значения.
+    #[must_use]
+    pub const fn data_type(self) -> CipDataType {
+        match self {
+            Self::Bool(_) => CipDataType::Bool,
+            Self::Int(_) => CipDataType::Int,
+            Self::Lreal(_) => CipDataType::Lreal,
+        }
+    }
+
+    /// Сырые байты значения (после типа и числа элементов).
+    ///
+    /// BOOL — 2 байта `[значение, 0x00]` (на проводе BOOL-данные всегда по
+    /// 2 байта: подтверждено чтением `Adim_Bukum` и записью `StartEN_psw`
+    /// в PCAP); INT — i16 LE; LREAL — f64 LE.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bool(v) => vec![u8::from(v), 0x00],
+            Self::Int(v) => v.to_le_bytes().to_vec(),
+            Self::Lreal(v) => v.to_le_bytes().to_vec(),
+        }
+    }
+}
+
+/// Кодирует запрос записи тега (`0x4D`) байт-в-байт по формату PCAP
+/// (поэлементная запись):
+///
+/// `[0x4D, path_words, path..., data_type u16 LE, 0x0001 u16 LE, value...]`
+///
+/// Примеры из дампа (`omron_test/agents/PCAP/enip_raw.txt`):
+/// - `StartEN_psw` (BOOL): `4D07 910B "StartEN_psw" 00 C100 0100 0100`;
+/// - `gun` (LREAL): `4D03 9103 "gun" 00 CB00 0100 <8 B 111.0>`;
+/// - элемент `BukumData[0][0]` (LREAL): `4D08 9109 "BukumData" 00 2800 2800
+///   CB00 0100 <8 B 1.0>`.
+///
+/// Слово `01 00` после типа данных — число записываемых элементов
+/// ([`WRITE_ELEMENT_COUNT`]; поэлементная запись всегда = 1).
+#[must_use]
+pub fn encode_write_tag_request(path: &[u8], data_type: CipDataType, value: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(6 + path.len() + value.len());
+    buf.push(SERVICE_WRITE_TAG);
+    buf.push(path_size_words(path));
+    buf.extend_from_slice(path);
+    buf.extend_from_slice(&data_type.code().to_le_bytes());
+    buf.extend_from_slice(&WRITE_ELEMENT_COUNT.to_le_bytes());
+    buf.extend_from_slice(value);
+    buf
+}
+
+/// Разбирает ответ на запись тега: успех — `CD 00 00 00` (4 байта:
+/// service `0xCD`, general_status, addl_size, path_size — все нулевые);
+/// при `general_status != 0` — [`CipError::Status`] (в т.ч. `0x08` Service
+/// not supported — mock-plc с `accept_writes = false` и NX102 на `0x53`).
+pub fn parse_write_reply(raw: &[u8]) -> Result<(), CipError> {
+    let reply = parse_cip_reply(raw)?;
+    if reply.reply_service != SERVICE_WRITE_TAG_REPLY {
+        return Err(CipError::InvalidFormat(format!(
+            "write reply: expected service {SERVICE_WRITE_TAG_REPLY:#04X}, got {:#04X}",
+            reply.reply_service
+        )));
+    }
+    Ok(())
+}
+
+/// Пишет тег (поэлементная запись `0x4D`): путь из [`encode_tag_path`],
+/// значение — [`WriteValue`]; возвращает [`CipError::Status`] при отказе
+/// ПЛК (в т.ч. `0x08`, если запись не поддерживается).
+pub fn write_tag(
+    client: &mut EipClient,
+    name: &str,
+    indices: &[u16],
+    value: WriteValue,
+) -> Result<(), CipError> {
+    let path = encode_tag_path(name, indices);
+    let request = encode_write_tag_request(&path, value.data_type(), &value.to_bytes());
+    let raw = client.send_rr_data(&request)?;
+    parse_write_reply(&raw)
 }
 
 /// Разбирает ответ CIP по стандартной раскладке:
@@ -758,6 +872,109 @@ mod tests {
 
         // Нечётная длина (11 B) — хвостового 0x00 нет.
         assert_eq!(*request.last().unwrap(), b'w');
+    }
+
+    // --- TASK15: запись 0x4D (формат PCAP, байт-в-байт) ---
+
+    #[test]
+    fn encode_write_tag_request_exact_bytes_pcap() {
+        // PCAP, StartEN_psw (BOOL): 4D07 910B "StartEN_psw" 00 C100 0100 0100.
+        let path = encode_tag_path("StartEN_psw", &[]);
+        let request = encode_write_tag_request(&path, CipDataType::Bool, &[0x01, 0x00]);
+        let mut expected = vec![0x4D, 0x07, 0x91, 0x0B];
+        expected.extend_from_slice(b"StartEN_psw");
+        expected.push(0x00); // выравнивание нечётного имени
+        expected.extend_from_slice(&[0xC1, 0x00, 0x01, 0x00, 0x01, 0x00]);
+        assert_eq!(request, expected);
+
+        // PCAP, gun (LREAL = 111.0): 4D03 9103 "gun" 00 CB00 0100 <8 B>.
+        let path = encode_tag_path("gun", &[]);
+        let request = encode_write_tag_request(&path, CipDataType::Lreal, &111.0f64.to_le_bytes());
+        let mut expected = vec![0x4D, 0x03, 0x91, 0x03];
+        expected.extend_from_slice(b"gun");
+        expected.push(0x00);
+        expected.extend_from_slice(&[0xCB, 0x00, 0x01, 0x00]);
+        expected.extend_from_slice(&111.0f64.to_le_bytes());
+        assert_eq!(request, expected);
+
+        // PCAP, элемент BukumData[0][0] (LREAL = 1.0): 4D08 9109 "BukumData"
+        // 00 2800 2800 CB00 0100 <8 B>.
+        let path = encode_tag_path("BukumData", &[0, 0]);
+        let request = encode_write_tag_request(&path, CipDataType::Lreal, &1.0f64.to_le_bytes());
+        let mut expected = vec![0x4D, 0x08, 0x91, 0x09];
+        expected.extend_from_slice(b"BukumData");
+        expected.push(0x00);
+        expected.extend_from_slice(&[0x28, 0x00, 0x28, 0x00]);
+        expected.extend_from_slice(&[0xCB, 0x00, 0x01, 0x00]);
+        expected.extend_from_slice(&1.0f64.to_le_bytes());
+        assert_eq!(request, expected);
+
+        // INT (i16 LE): путь "AktifAdim" + 2800, тип C300, счётчик 0100.
+        let path = encode_tag_path("AktifAdim", &[0]);
+        let request = encode_write_tag_request(&path, CipDataType::Int, &(-2i16).to_le_bytes());
+        let mut expected = vec![0x4D];
+        expected.push(path_size_words(&path));
+        expected.extend_from_slice(&encode_symbolic_segment("AktifAdim"));
+        expected.extend_from_slice(&[0x28, 0x00]);
+        expected.extend_from_slice(&[0xC3, 0x00, 0x01, 0x00, 0xFE, 0xFF]);
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn write_value_encoding() {
+        // BOOL на проводе — 2 байта (значение + 0x00), как в чтении/записи PCAP.
+        assert_eq!(WriteValue::Bool(true).to_bytes(), vec![0x01, 0x00]);
+        assert_eq!(WriteValue::Bool(false).to_bytes(), vec![0x00, 0x00]);
+        assert_eq!(WriteValue::Int(-2).to_bytes(), vec![0xFE, 0xFF]);
+        assert_eq!(
+            WriteValue::Lreal(1.5).to_bytes(),
+            1.5f64.to_le_bytes().to_vec()
+        );
+        assert_eq!(WriteValue::Bool(true).data_type(), CipDataType::Bool);
+        assert_eq!(WriteValue::Int(0).data_type(), CipDataType::Int);
+        assert_eq!(WriteValue::Lreal(0.0).data_type(), CipDataType::Lreal);
+    }
+
+    #[test]
+    fn parse_write_reply_ok_and_errors() {
+        // Успех: CD 00 00 00 (4 B).
+        assert!(parse_write_reply(&[0xCD, 0x00, 0x00, 0x00]).is_ok());
+
+        // Статус 0x08 (Service not supported — accept_writes=false): CD 08 00 00.
+        let err = parse_write_reply(&[0xCD, 0x08, 0x00, 0x00]).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CipError::Status {
+                    general_status: 0x08,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // Статус 0x05 (путь недоступен).
+        let err = parse_write_reply(&[0xCD, 0x05, 0x00, 0x00]).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CipError::Status {
+                    general_status: 0x05,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // Чужой сервис (ответ чтения вместо записи) — InvalidFormat.
+        let err = parse_write_reply(&[0xCC, 0x00, 0x00, 0x00]).unwrap_err();
+        assert!(matches!(err, CipError::InvalidFormat(_)), "{err:?}");
+
+        // Короткий буфер.
+        assert!(matches!(
+            parse_write_reply(&[0xCD, 0x00]),
+            Err(CipError::ShortBuffer { .. })
+        ));
     }
 
     #[test]

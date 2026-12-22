@@ -3,7 +3,10 @@
 //!
 //! Правила проекта (`AGENTS.md`):
 //! - `#![forbid(unsafe_code)]`;
-//! - никакого кода записи CIP (`0x4D`/`0x53`) — только чтение (`0x4C`, метаданные `0x4B`);
+//! - поллер (`poller`) строго READ-ONLY; коды записи CIP (`0x4D`) добавлены
+//!   в TASK15 по явному разрешению таска и включаются только опцией
+//!   `MockOptions.accept_writes` в mock-plc (реальный станок — в другой
+//!   стране, write-path проверяется против mock-plc);
 //! - `thiserror` в библиотеке, `anyhow` только в бинарниках/тестах;
 //! - `nalgebra` здесь не нужен (появится позже при добавлении геометрии).
 //!
@@ -28,7 +31,7 @@ pub mod mock_plc;
 pub mod poller;
 pub mod tags;
 
-pub use cip::{CipDataType, CipError, CipReply};
+pub use cip::{CipDataType, CipError, CipReply, WriteValue};
 pub use eip::{EipClient, EipError, IdentityInfo};
 pub use poller::{PlcConfig, PlcError, PlcPoller, SharedState};
 pub use tags::{PlcSnapshot, PlcStatus, PollScreen, RttStats};

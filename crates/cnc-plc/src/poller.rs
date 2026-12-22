@@ -267,6 +267,9 @@ pub struct PlcPoller {
     cmd_tx: Sender<PlcCommand>,
     state: Arc<RwLock<SharedState>>,
     handle: Option<JoinHandle<()>>,
+    /// Конфигурация подключения (TASK15: write-path HMI подключается
+    /// отдельным соединением к тому же адресу).
+    config: PlcConfig,
 }
 
 impl PlcPoller {
@@ -283,14 +286,25 @@ impl PlcPoller {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let state = Arc::new(RwLock::new(SharedState::new()));
         let state_bg = Arc::clone(&state);
+        // Копия конфига остаётся в `Self` (getter `config()`); поток
+        // получает свою копию.
+        let bg_config = config.clone();
         let handle = thread::Builder::new()
             .name("cnc-plc-poller".to_owned())
-            .spawn(move || poll_loop(config, state_bg, cmd_rx))?;
+            .spawn(move || poll_loop(bg_config, state_bg, cmd_rx))?;
         Ok(Self {
             cmd_tx,
             state,
             handle: Some(handle),
+            config,
         })
+    }
+
+    /// Конфигурация подключения (TASK15: HMI write-path строит отдельное
+    /// соединение к тому же адресу; поллер остаётся READ-ONLY).
+    #[must_use]
+    pub fn config(&self) -> PlcConfig {
+        self.config.clone()
     }
 
     /// Сменить активный экран (разовое обновление блоков экрана).

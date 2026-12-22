@@ -26,8 +26,12 @@
 //!   `cnc_model::pipe3d` (осевая линия + свип трубы) → bevy-меш с кэшем
 //!   перестроек и фиксированной камерой; отрисовка в общей 3D-сцене
 //!   (egui-панель превью прозрачная).
+//! - [`write_path`] — write-path (TASK15): предохранители записи кнопок
+//!   (Connected-only, модальное подтверждение, read-back, откат), IO-исполнитель
+//!   `0x4D` и полевой журнал `--field-log`.
 
 pub mod form_main;
 pub mod layout;
 pub mod otomatik_screen;
 pub mod pipe_preview;
+pub mod write_path;

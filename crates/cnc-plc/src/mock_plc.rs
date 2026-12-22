@@ -3,7 +3,9 @@
 //! Назначение: интеграционные тесты `cnc-plc` без реального ПЛК и отладочный
 //! бинарник `mock-plc` (CLI `--bind`, дефолт `127.0.0.1:14481`).
 //!
-//! Поддерживаются только **чтение**-сервисы (правило 8 `AGENTS.md`):
+//! Поддерживаются **чтение**-сервисы; запись `0x4D` — только при опции
+//! [`MockOptions::accept_writes`] (TASK15; по умолчанию mock строго
+//! READ-ONLY, правило 8 `AGENTS.md`):
 //! - `0x0063` ListIdentity (50 B ответ, `"NX102-1200"` rev 2.9);
 //! - `0x0065` RegisterSession (новый дескриптор сессии);
 //! - `0x0066` UnregisterSession (соединение закрывается БЕЗ ответа);
@@ -18,8 +20,20 @@
 //!   - `0x4C` без индексов: `0x11` на 2D-массивах; `BOOL[32]` -> 4 B `u32`
 //!     (`Selections = 0x008002AE`); скаляры — значения из живого `probe_log`;
 //!   - `0x52` -> `0x08` (Service not supported, NX102 rev 2.9);
-//!   - любые `0x4D`/`0x53` -> `0x08` (запись не поддерживается — mock их
-//!     НЕ реализует и не реализует).
+//!   - `0x4D`/`0x53` -> `0x08` (Service not supported), ПОКА не включена
+//!     опция [`MockOptions::accept_writes`] (дефолт `false` — поведение
+//!     TASK13 сохранено: mock записи не принимает).
+//!
+//! Приём записей (TASK15, только против mock — реального станка нет):
+//! - `accept_writes = true` — mock принимает поэлементную запись `0x4D`
+//!   (формат PCAP: `4D <path_words> <path> <type u16 LE> <01 00> <value>`,
+//!   типы BOOL/INT/LREAL; ответ `CD 00 00 00`) и хранит записанные значения
+//!   (скаляры `Adim_Bukum`/`AktifAdim`, ячейки 2D-массивов `AxisStatus[9][4]`,
+//!   биты `Selections[0..2]`), эхоируя их при subsequent reads;
+//!   `0x53` (чанковая запись) не принимается никогда — формат не подтверждён;
+//! - счётчик `write_requests()` (TASK13) учитывает ВСЕ полученные сервисы
+//!   записи `0x4D`/`0x53` (и принятые, и отвергнутые) — read-only проверка
+//!   поллера остаётся валидной.
 //!
 //! Данные массивов детерминированы: `values[i] = i * 0.125 + 1.0`
 //! (`BukumData[0][0]` по формуле и так равен `1.0`), плюс overrides значений
@@ -42,10 +56,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::cip::{WriteValue, WRITE_ELEMENT_COUNT};
 use crate::tags::{
     AXIS_STATUS_COLS, AXIS_STATUS_ROWS, BUKUM_DATA_COLS, BUKUM_DATA_ROWS,
     MANUAL_SETTINGS_DEFAULT_COLS, MANUAL_SETTINGS_DEFAULT_ROWS, PAR_SETTINGS_COLS,
@@ -137,6 +152,10 @@ pub struct MockOptions {
     /// `Selections[0..2]` (биты 0..2 маски `BOOL[32]`) переключаются каждые
     /// M запросов (дефолт 8).
     pub selections_toggle_every: usize,
+    /// Принимать поэлементные записи `0x4D` (TASK15): mock хранит записанные
+    /// значения тегов и эхоит их при subsequent reads. Дефолт `false` —
+    /// запись отвергается статусом `0x08` (поведение TASK13).
+    pub accept_writes: bool,
 }
 
 impl Default for MockOptions {
@@ -149,6 +168,7 @@ impl Default for MockOptions {
             axis_oscillation_amplitude: 25.0,
             axis_oscillation_period: 20,
             selections_toggle_every: 8,
+            accept_writes: false,
         }
     }
 }
@@ -236,6 +256,23 @@ struct MockDb {
     dims: HashMap<String, (usize, usize)>,
     /// Имя -> скаляр.
     scalars: HashMap<String, Scalar>,
+    /// Записанные значения (TASK15, `accept_writes`): переопределяют базовые
+    /// значения и динамическое расписание при чтении.
+    written: Mutex<WrittenState>,
+}
+
+/// Записанные в ПЛК значения (переопределения чтения; TASK15).
+#[derive(Default)]
+struct WrittenState {
+    /// Скалярные теги (`Adim_Bukum`, `AktifAdim`, маска `Selections`, ...).
+    scalars: HashMap<String, Scalar>,
+    /// Ячейки 2D-массивов: имя -> (row, col) -> LREAL (`AxisStatus[9][4]`).
+    cells: HashMap<String, HashMap<(usize, usize), f64>>,
+}
+
+/// Блокировка [`MockDb::written`] с восстановлением после отравления.
+fn lock_written(db: &MockDb) -> std::sync::MutexGuard<'_, WrittenState> {
+    db.written.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Детерминированное заполнение LREAL-массива: `i * 0.125 + 1.0`.
@@ -335,6 +372,7 @@ fn build_db(manual_dims: (usize, usize)) -> MockDb {
         arrays,
         dims,
         scalars,
+        written: Mutex::new(WrittenState::default()),
     }
 }
 
@@ -503,6 +541,132 @@ fn cip_read_reply(data_type: u16, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Успешный ответ на запись `0x4D`: `CD 00 00 00` (4 байта; PCAP).
+fn cip_write_ok_reply() -> Vec<u8> {
+    vec![0xCD, ST_OK, 0x00, 0x00]
+}
+
+/// Ошибка пути/данных записи: `[0xCD, status, 0, 0]`.
+fn cip_write_error_reply(status: u8) -> Vec<u8> {
+    cip_status_reply(SVC_WRITE_TAG, status)
+}
+
+/// Число битов маски `BOOL[32]` (элементные записи `Selections[i]`).
+const BOOL32_BITS: u16 = 32;
+
+/// Сервис `0x4D` (поэлементная запись; TASK15, `accept_writes = true`).
+///
+/// Формат запроса (PCAP, байт-в-байт):
+/// `4D <path_words> <path...> <data_type u16 LE> <count u16 LE> <value...>`,
+/// где `count = 1` (поэлементная запись; больше — не поддерживается).
+/// Типы значения: BOOL (1..=2 байта), INT (2 байта), LREAL (8 байт).
+///
+/// Цели записи:
+/// - скаляр без индексов (`Adim_Bukum`, `AktifAdim`, ...) — тип должен
+///   совпадать с типом тега;
+/// - ячейка 2D-массива (`AxisStatus[9][4]`) — только LREAL, в пределах границ;
+/// - элемент `BOOL[32]` (`Selections[i]`, i < 32) — устанавливает/снимает бит
+///   маски (оставшиеся биты сохраняются).
+///
+/// Все отказы — статус `0x05` (путь/данные недоступны); успех — `CD 00 00 00`.
+fn handle_write_tag(cip: &[u8], db: &MockDb) -> Vec<u8> {
+    // Шапка: 4D <path_words> <path> + минимум data_type(2) + count(2).
+    if cip.len() < 6 {
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let path_words = usize::from(cip[1]);
+    let path_end = 2 + path_words * 2;
+    if cip.len() < path_end + 4 {
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let path = match parse_cip_path(&cip[2..path_end]) {
+        Ok(p) => p,
+        Err(status) => return cip_write_error_reply(status),
+    };
+    let name = match &path.name {
+        Some(n) => n.clone(),
+        None => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
+    };
+    // Имя со скобками (например, `AxisStatus[0]`) — тег не найден.
+    if name.contains('[') || name.contains(']') {
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
+    // Чанковая запись (`80 03`) не поддерживается: формат не подтверждён.
+    if path.chunk.is_some() {
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
+
+    let data = &cip[path_end..];
+    let data_type = u16::from_le_bytes([data[0], data[1]]);
+    let count = u16::from_le_bytes([data[2], data[3]]);
+    if count != WRITE_ELEMENT_COUNT {
+        // Поэлементная запись — единственный подтверждённый режим (PCAP).
+        return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+    }
+    let value = &data[4..];
+    let write_value = match (data_type, value) {
+        (DT_BOOL, v) if !v.is_empty() && v.len() <= 2 => WriteValue::Bool(v[0] != 0),
+        (DT_INT, v) if v.len() >= 2 => WriteValue::Int(i16::from_le_bytes([v[0], v[1]])),
+        (DT_LREAL, v) if v.len() >= 8 => {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&v[..8]);
+            WriteValue::Lreal(f64::from_le_bytes(bytes))
+        }
+        _ => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
+    };
+
+    let mut written = lock_written(db);
+    if path.indices.is_empty() {
+        // Скаляр без индексов: тип записываемого значения = тип тега.
+        let current = match db.scalars.get(name.as_str()) {
+            Some(s) => *s,
+            None => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
+        };
+        let stored = match (current, write_value) {
+            (Scalar::Bool(_), WriteValue::Bool(v)) => Scalar::Bool(v),
+            (Scalar::Int(_), WriteValue::Int(v)) => Scalar::Int(v),
+            (Scalar::Lreal(_), WriteValue::Lreal(v)) => Scalar::Lreal(v),
+            _ => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
+        };
+        written.scalars.insert(name, stored);
+    } else if db.dims.contains_key(name.as_str()) {
+        // Ячейка 2D-массива: только LREAL, в пределах границ.
+        if path.indices.len() != 2 || !matches!(write_value, WriteValue::Lreal(_)) {
+            return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+        }
+        let (rows, cols) = db.dims[name.as_str()];
+        let (row, col) = (usize::from(path.indices[0]), usize::from(path.indices[1]));
+        if row >= rows || col >= cols {
+            return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+        }
+        if let WriteValue::Lreal(v) = write_value {
+            written.cells.entry(name).or_default().insert((row, col), v);
+        }
+    } else {
+        // Элемент `BOOL[32]` (`Selections[i]`): бит маски, остальные сохраняются.
+        if path.indices.len() != 1 || !matches!(write_value, WriteValue::Bool(_)) {
+            return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+        }
+        let bit = path.indices[0];
+        if bit >= BOOL32_BITS {
+            return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN);
+        }
+        // Текущая маска: записанное переопределение или базовое значение.
+        let base = db.scalars.get(name.as_str());
+        let mask = match written.scalars.get(name.as_str()).or(base) {
+            Some(Scalar::Bool32(mask)) => *mask,
+            _ => return cip_write_error_reply(ST_PATH_DESTINATION_UNKNOWN),
+        };
+        let mask = if matches!(write_value, WriteValue::Bool(true)) {
+            mask | (1u32 << bit)
+        } else {
+            mask & !(1u32 << bit)
+        };
+        written.scalars.insert(name, Scalar::Bool32(mask));
+    }
+    cip_write_ok_reply()
+}
+
 /// Обрабатывает CIP-запрос из SendRRData; возвращает CIP-ответ.
 ///
 /// `probed` — теги, для которых в текущем соединении уже прочитан `0x4B`
@@ -537,10 +701,15 @@ fn handle_cip_request(
             cip_status_reply(SVC_READ_FRAGMENTED, ST_SERVICE_NOT_SUPPORTED)
         }
         SVC_WRITE_TAG | SVC_WRITE_TAG_FRAGMENTED => {
-            // Строго READ-ONLY: запись не поддерживается (и не реализована);
-            // факт попытки учитывается счётчиком (TASK13).
+            // Счётчик полученных сервисов записи учитывает ВСЕ попытки (TASK13);
+            // принимается только поэлементная `0x4D` при `accept_writes`
+            // (TASK15), иначе — старый ответ `0x08` (Service not supported).
             write_counter.fetch_add(1, Ordering::SeqCst);
-            cip_status_reply(cip[0], ST_SERVICE_NOT_SUPPORTED)
+            if options.accept_writes && cip[0] == SVC_WRITE_TAG {
+                handle_write_tag(cip, db)
+            } else {
+                cip_status_reply(cip[0], ST_SERVICE_NOT_SUPPORTED)
+            }
         }
         other => cip_status_reply(other, ST_SERVICE_NOT_SUPPORTED),
     }
@@ -642,13 +811,36 @@ fn handle_chunk_read(
         return cip_status_reply(SVC_READ_TAG, ST_PATH_DESTINATION_UNKNOWN);
     }
     // data_type присутствует во ВСЕХ чанках (включая continuation) — TASK1.
-    if options.dynamic && name == TAG_AXIS_STATUS {
+    let mut out = if options.dynamic && name == TAG_AXIS_STATUS {
         // Динамический сценарий: `AxisStatus` пересобирается от номера
         // запроса; нарезка та же (чанк может резать LREAL посередине).
         let dynamic = dynamic_axis_status_bytes(request, bytes, options);
-        return cip_read_reply(DT_LREAL, &dynamic[start..end]);
+        dynamic[start..end].to_vec()
+    } else {
+        bytes[start..end].to_vec()
+    };
+    // Записанные ячейки (TASK15) переопределяют и базовые, и динамические.
+    overlay_written_cells(db, name, &mut out, start);
+    cip_read_reply(DT_LREAL, &out)
+}
+
+/// Накладывает записанные ячейки 2D-массива (TASK15) на срез `out`,
+/// соответствующий абсолютному смещению `start` в массиве.
+fn overlay_written_cells(db: &MockDb, name: &str, out: &mut [u8], start: usize) {
+    let cols = match db.dims.get(name) {
+        Some((_, cols)) => *cols,
+        None => return,
+    };
+    let written = lock_written(db);
+    let Some(cells) = written.cells.get(name) else {
+        return;
+    };
+    for ((row, col), value) in cells {
+        let offset = (row * cols + col) * 8;
+        if offset >= start && offset + 8 <= start + out.len() {
+            out[offset - start..offset - start + 8].copy_from_slice(&value.to_le_bytes());
+        }
     }
-    cip_read_reply(DT_LREAL, &bytes[start..end])
 }
 
 /// Точечное чтение `[i][j]` 2D-массива; границы -> `0x05`.
@@ -673,11 +865,15 @@ fn handle_element_read(
     }
     let bytes = &db.arrays[name];
     let start = (i * cols + j) * 8;
-    if options.dynamic && name == TAG_AXIS_STATUS {
+    let mut out = if options.dynamic && name == TAG_AXIS_STATUS {
         let dynamic = dynamic_axis_status_bytes(request, bytes, options);
-        return cip_read_reply(DT_LREAL, &dynamic[start..start + 8]);
-    }
-    cip_read_reply(DT_LREAL, &bytes[start..start + 8])
+        dynamic[start..start + 8].to_vec()
+    } else {
+        bytes[start..start + 8].to_vec()
+    };
+    // Записанная ячейка (TASK15) переопределяет значение чтения.
+    overlay_written_cells(db, name, &mut out, start);
+    cip_read_reply(DT_LREAL, &out)
 }
 
 /// Чтение без индексов: `BOOL[32]` / скаляры; 2D-массив без индексов -> `0x11`.
@@ -690,6 +886,15 @@ fn handle_scalar_or_bool32(
     if db.dims.contains_key(name) {
         // 2D-массив без индексов.
         return cip_status_reply(SVC_READ_TAG, ST_INVALID_2D_NO_INDICES);
+    }
+    // Записанное значение (TASK15) имеет приоритет над базовым и
+    // динамическим расписанием.
+    let written_scalar = {
+        let written = lock_written(db);
+        written.scalars.get(name).copied()
+    };
+    if let Some(scalar) = written_scalar {
+        return cip_read_reply(scalar.data_type(), &scalar.data());
     }
     if options.dynamic {
         // Динамический сценарий: расписание от номера запроса.
@@ -986,7 +1191,10 @@ impl Drop for MockPlc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cip::{build_read_tag_request, encode_symbolic_segment};
+    use crate::cip::{
+        build_read_tag_request, encode_symbolic_segment, encode_tag_path, encode_write_tag_request,
+        CipDataType,
+    };
 
     #[test]
     fn lreal_array_formula_and_override() {
@@ -1274,5 +1482,217 @@ mod tests {
             assert_eq!(reply[1], ST_SERVICE_NOT_SUPPORTED);
         }
         assert_eq!(write_counter.load(Ordering::Relaxed), 2);
+    }
+
+    // --- TASK15: приём записей (accept_writes) ---
+
+    /// Собирает запрос поэлементной записи `0x4D` (формат PCAP).
+    fn write_request(name: &str, indices: &[u16], value: WriteValue) -> Vec<u8> {
+        let path = encode_tag_path(name, indices);
+        encode_write_tag_request(&path, value.data_type(), &value.to_bytes())
+    }
+
+    /// Вызов обработчика с фиксированным состоянием (тесты записи).
+    fn call_with(
+        cip: &[u8],
+        db: &MockDb,
+        options: &MockOptions,
+        probed: &mut HashSet<String>,
+        counter: &AtomicU32,
+        writes: &AtomicU64,
+    ) -> Vec<u8> {
+        handle_cip_request(cip, db, options, probed, counter, writes)
+    }
+
+    #[test]
+    fn write_tag_accepted_and_echoed_on_reads() {
+        let options = MockOptions {
+            accept_writes: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let counter = AtomicU32::new(0);
+        let writes = AtomicU64::new(0);
+        let mut probed = HashSet::new();
+        let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
+
+        // 1. Скаляр `Adim_Bukum = true` (BOOL): запись принята, чтение эхоит.
+        let reply = call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)));
+        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        let reply = call(&build_read_tag_request(
+            &encode_symbolic_segment(TAG_ADIM_BUKUM),
+            1,
+        ));
+        assert_eq!(reply[0], 0xCC);
+        assert_ne!(reply[6], 0, "Adim_Bukum должен эхоить true");
+
+        // 2. Ячейка `AxisStatus[9][4] = 0.0` (LREAL): базовое значение было
+        //    94*0.125+1 = 12.75 -> после записи чтение возвращает 0.0.
+        let reply = call(&write_request(
+            TAG_AXIS_STATUS,
+            &[9, 4],
+            WriteValue::Lreal(0.0),
+        ));
+        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        let reply = call(&build_read_tag_request(
+            &encode_tag_path(TAG_AXIS_STATUS, &[9, 4]),
+            1,
+        ));
+        let value = f64::from_le_bytes(reply[6..14].try_into().unwrap());
+        assert_eq!(value, 0.0);
+
+        // 3. Бит `Selections[0]` (BOOL[32]): базовая маска 0x008002AE (бит 0 = 0);
+        //    запись ставит бит, остальные сохраняются.
+        let reply = call(&write_request(TAG_SELECTIONS, &[0], WriteValue::Bool(true)));
+        assert_eq!(reply, vec![0xCD, ST_OK, 0x00, 0x00]);
+        let reply = call(&build_read_tag_request(
+            &encode_symbolic_segment(TAG_SELECTIONS),
+            1,
+        ));
+        let mask = u32::from_le_bytes(reply[6..10].try_into().unwrap());
+        assert_eq!(mask, 0x0080_02AF);
+        assert_ne!(mask & (1 << 23), 0, "старшие биты маски сохранены");
+
+        // 4. Счётчик записей (TASK13): учтены все 3 попытки.
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn write_tag_rejected_without_accept_writes() {
+        // Дефолт (accept_writes = false): запись отвергается 0x08, значение
+        // не меняется — поведение TASK13 сохранено.
+        let options = MockOptions::default();
+        let db = build_db((32, 5));
+        let counter = AtomicU32::new(0);
+        let writes = AtomicU64::new(0);
+        let mut probed = HashSet::new();
+        let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
+
+        let reply = call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)));
+        assert_eq!(reply, vec![0xCD, ST_SERVICE_NOT_SUPPORTED, 0x00, 0x00]);
+        // Значение не изменилось (базовый false).
+        let reply = call(&build_read_tag_request(
+            &encode_symbolic_segment(TAG_ADIM_BUKUM),
+            1,
+        ));
+        assert_eq!(reply[6], 0);
+
+        // `0x53` (чанковая запись) не принимается никогда — даже при
+        // accept_writes = true (формат не подтверждён PCAP).
+        let options = MockOptions {
+            accept_writes: true,
+            ..MockOptions::default()
+        };
+        let reply = call_with(
+            &[SVC_WRITE_TAG_FRAGMENTED, 0x00, 0x00, 0x00],
+            &db,
+            &options,
+            &mut probed,
+            &counter,
+            &writes,
+        );
+        assert_eq!(reply, vec![0xD3, ST_SERVICE_NOT_SUPPORTED, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn write_tag_malformed_errors() {
+        let options = MockOptions {
+            accept_writes: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let counter = AtomicU32::new(0);
+        let writes = AtomicU64::new(0);
+        let mut probed = HashSet::new();
+        let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
+
+        let unknown = vec![0xCD, ST_PATH_DESTINATION_UNKNOWN, 0x00, 0x00];
+
+        // Пустой путь.
+        assert_eq!(call(&[SVC_WRITE_TAG, 0x00, 0x00, 0x00]), unknown);
+        // Неизвестный тег.
+        assert_eq!(
+            call(&write_request(
+                "NonexistentTag",
+                &[],
+                WriteValue::Bool(true)
+            )),
+            unknown
+        );
+        // Выход за границы 2D-массива.
+        assert_eq!(
+            call(&write_request(
+                TAG_AXIS_STATUS,
+                &[10, 0],
+                WriteValue::Lreal(1.0)
+            )),
+            unknown
+        );
+        // Несовпадение типа значения и тега (LREAL -> BOOL-скаляр).
+        assert_eq!(
+            call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Lreal(1.0))),
+            unknown
+        );
+        // Число элементов != 1 (поэлементная запись — единственный режим).
+        let path = encode_tag_path(TAG_ADIM_BUKUM, &[]);
+        let mut request = encode_write_tag_request(&path, CipDataType::Bool, &[0x01, 0x00]);
+        let count_offset = 2 + path.len() + 2;
+        request[count_offset] = 0x02;
+        assert_eq!(call(&request), unknown);
+        // Индекс >= 32 у BOOL[32].
+        assert_eq!(
+            call(&write_request(
+                TAG_SELECTIONS,
+                &[32],
+                WriteValue::Bool(true)
+            )),
+            unknown
+        );
+    }
+
+    #[test]
+    fn written_values_override_dynamic_schedule() {
+        // Динамический сценарий + accept_writes: записанное значение имеет
+        // приоритет над расписанием; детерминизм последовательностей сохранён.
+        let options = MockOptions {
+            dynamic: true,
+            accept_writes: true,
+            ..MockOptions::default()
+        };
+        let db = build_db((32, 5));
+        let counter = AtomicU32::new(0);
+        let writes = AtomicU64::new(0);
+        let mut probed = HashSet::new();
+        let mut call = |cip: &[u8]| call_with(cip, &db, &options, &mut probed, &counter, &writes);
+
+        // Без записи Adim_Bukum чередуется по шагам (запрос 0 -> false).
+        let read = build_read_tag_request(&encode_symbolic_segment(TAG_ADIM_BUKUM), 1);
+        assert_eq!(call(&read)[6], 0);
+        // Запись true -> subsequent reads эхоят true (расписание переопределено).
+        call(&write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)));
+        for _ in 0..3 {
+            assert_eq!(call(&read)[6], 1);
+        }
+        // Две независимые базы с одинаковой последовательностью (запись +
+        // чтения) дают идентичные ответы.
+        let run = || {
+            let db = build_db((32, 5));
+            let counter = AtomicU32::new(0);
+            let writes = AtomicU64::new(0);
+            let mut probed = HashSet::new();
+            [
+                call_with(&read, &db, &options, &mut probed, &counter, &writes),
+                call_with(
+                    &write_request(TAG_ADIM_BUKUM, &[], WriteValue::Bool(true)),
+                    &db,
+                    &options,
+                    &mut probed,
+                    &counter,
+                    &writes,
+                ),
+                call_with(&read, &db, &options, &mut probed, &counter, &writes),
+            ]
+        };
+        assert_eq!(run(), run());
     }
 }

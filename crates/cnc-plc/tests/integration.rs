@@ -18,8 +18,8 @@ use cnc_plc::cip::{
     build_read_chunked_request, build_read_tag_request, decode_bool32_mask, decode_int_slice,
     decode_lreal_slice, decode_scalar_bool, decode_udint_slice, decode_word_slice,
     encode_symbolic_segment, encode_tag_path, parse_cip_reply, read_bytes_chunked,
-    read_tag_element, read_tag_metadata, read_tag_scalar, CipDataType, CipError, CipReply,
-    DEFAULT_CHUNK_SIZE,
+    read_tag_element, read_tag_metadata, read_tag_scalar, write_tag, CipDataType, CipError,
+    CipReply, WriteValue, DEFAULT_CHUNK_SIZE,
 };
 use cnc_plc::eip::EipClient;
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
@@ -660,4 +660,123 @@ fn dynamic_mockplc_two_runs_same_request_sequence() {
 
     let static_run = run(false).expect("static run");
     assert_ne!(dynamic_a, static_run);
+}
+
+// --- TASK15: write-path 0x4D против MockPlc (accept_writes) ---
+
+#[test]
+fn write_read_back_over_loopback_accept_writes() {
+    // Полный write→read-back цикл по настоящему loopback-сокету для всех
+    // целей кнопок экрана Otomatik (TASK15):
+    // - `Adim_Bukum` (скаляр, BOOL);
+    // - `AktifAdim` (скаляр, INT);
+    // - `Selections[0]` (бит BOOL[32], остальные биты сохраняются);
+    // - `AxisStatus[9][4] = 0` (ячейка LREAL, сброс счётчика Reset).
+    let mock = MockPlc::start_with_options(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr"),
+        MockOptions {
+            accept_writes: true,
+            ..MockOptions::default()
+        },
+    )
+    .expect("mock start (accept_writes)");
+    let mut client = client_for(&mock);
+
+    // 1. Adim_Bukum = true (кнопка «Adım»).
+    write_tag(&mut client, "Adim_Bukum", &[], WriteValue::Bool(true)).expect("write adim_bukum");
+    let reply = read_tag_scalar(&mut client, "Adim_Bukum").expect("read back");
+    assert!(decode_scalar_bool(&reply.data).expect("decode bool"));
+
+    // 2. AktifAdim = 7 (INT).
+    write_tag(&mut client, "AktifAdim", &[], WriteValue::Int(7)).expect("write aktif_adim");
+    let reply = read_tag_scalar(&mut client, "AktifAdim").expect("read back");
+    assert_eq!(
+        decode_int_slice(&reply.data).expect("decode int"),
+        vec![7i16]
+    );
+
+    // 3. Selections[0]: бит 0 базовой маски 0x008002AE = 0 -> ставим.
+    let reply = read_tag_scalar(&mut client, "Selections").expect("selections before");
+    let mask_before = decode_bool32_mask(&reply.data).expect("mask before");
+    assert!(!mask_before[0]);
+    write_tag(&mut client, "Selections", &[0], WriteValue::Bool(true)).expect("write sel[0]");
+    let reply = read_tag_scalar(&mut client, "Selections").expect("selections after");
+    let mask_after = decode_bool32_mask(&reply.data).expect("mask after");
+    assert!(mask_after[0], "бит Selections[0] должен быть установлен");
+    // Остальные биты маски сохранены (биты 1, 2, 3, 5, 7, 9, 23).
+    let enabled: Vec<usize> = (0..32).filter(|&i| mask_after[i]).collect();
+    assert_eq!(enabled, vec![0, 1, 2, 3, 5, 7, 9, 23]);
+
+    // 4. AxisStatus[9][4] = 0 (кнопка Reset; базово там 12.75).
+    let reply = read_tag_element(&mut client, "AxisStatus", &[9, 4]).expect("counter before");
+    assert_eq!(
+        decode_lreal_slice(&reply.data).expect("decode before"),
+        vec![12.75f64]
+    );
+    write_tag(&mut client, "AxisStatus", &[9, 4], WriteValue::Lreal(0.0)).expect("write reset");
+    let reply = read_tag_element(&mut client, "AxisStatus", &[9, 4]).expect("read back");
+    assert_eq!(
+        decode_lreal_slice(&reply.data).expect("decode after"),
+        vec![0.0f64]
+    );
+
+    // Счётчик записей (TASK13): учтены все 4 принятые записи.
+    assert_eq!(mock.write_requests(), 4);
+}
+
+#[test]
+fn write_rejected_without_accept_writes() {
+    // Дефолт (accept_writes = false): запись отвергается статусом 0x08
+    // (старое поведение), значение тега не меняется.
+    let mock = MockPlc::start().expect("mock start");
+    let mut client = client_for(&mock);
+
+    let err = write_tag(&mut client, "Adim_Bukum", &[], WriteValue::Bool(true)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            CipError::Status {
+                general_status: 0x08,
+                ..
+            }
+        ),
+        "unexpected: {err:?}"
+    );
+    let reply = read_tag_scalar(&mut client, "Adim_Bukum").expect("read");
+    assert!(!decode_scalar_bool(&reply.data).expect("decode"));
+
+    // Попытка засчитана счётчиком записей (но не выполнена).
+    assert_eq!(mock.write_requests(), 1);
+}
+
+#[test]
+fn poller_read_only_session_sends_no_write_requests() {
+    // Read-only режим (дефолт): поллер за N кадров опроса не отправляет
+    // ни одной записи — счётчик MockPlc обязан остаться 0.
+    let mock = MockPlc::start().expect("mock start");
+    let config = PlcConfig {
+        ip: "127.0.0.1".to_owned(),
+        port: mock.addr().port(),
+        connect_timeout: Duration::from_secs(1),
+        io_timeout: Duration::from_secs(1),
+        ..PlcConfig::default()
+    };
+    let poller = PlcPoller::start(config).expect("poller start");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            matches!(poller.status(), PlcStatus::Connected { .. })
+        }),
+        "poller did not connect"
+    );
+    // N кадров быстрого цикла (~100 мс) + тяжёлые блоки экрана Auto.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            poller.snapshot().bukum_data.is_some()
+        }),
+        "snapshot not read"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(poller.rtt().count >= 5, "poller must tick several times");
+    assert_eq!(mock.write_requests(), 0, "read-only poller must not write");
+    poller.shutdown();
 }

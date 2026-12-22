@@ -18,11 +18,19 @@
 //!
 //! Безопасность: поллер строго READ-ONLY (`PlcConfig::read_only = true`).
 //!
+//! Write-path (TASK15): запись кнопок экрана Otomatik (сервис CIP `0x4D`) —
+//! только при `PlcStatus::Connected`, через модальное подтверждение, с
+//! read-back и откатом UI-состояния при ошибке ([`cnc_hmi::write_path`]);
+//! соединение write-path — отдельное (поллер не меняется). Полевой журнал:
+//! `--field-log [path]` (дефолт `field_log.txt` рядом с исполняемым файлом) —
+//! все операции связи/подтверждения/записи/read-back/откаты с ротацией.
+//!
 //! 3D-превью трубы (TASK14): `Camera3d` + `DirectionalLight` в общей сцене;
 //! меш строится из программы гибки (`cnc_hmi::pipe_preview` →
 //! `cnc_model::pipe3d`) с кэшем перестроек; egui-панель «Önizleme 3D»
 //! прозрачная — 3D-сцена просвечивает под egui-оверлеем.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +43,7 @@ use cnc_hmi::form_main::{FormMainAssets, FormMainState, draw_form_main, load_for
 use cnc_hmi::layout;
 use cnc_hmi::otomatik_screen::{OtomatikScreenAction, ScreenSource, draw_otomatik_screen};
 use cnc_hmi::pipe_preview::{PipeScene, pipe_preview_system};
+use cnc_hmi::write_path::{FieldLog, FieldOp, WriteUi};
 use cnc_plc::mock_plc::{MockOptions, MockPlc};
 use cnc_plc::poller::{PlcConfig, PlcPoller};
 use cnc_plc::tags::PollScreen;
@@ -63,18 +72,27 @@ enum PlcTarget {
 
 fn usage() {
     println!("cnc-hmi — HMI станка CANSA 217 CNC32R3_5x (TASK13: live-источник Otomatik)");
-    println!("использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>]");
+    println!(
+        "использование: cnc-hmi [--mock [<addr:port>] | --addr <ip:port>] [--field-log [<path>]]"
+    );
     println!("  --mock [<addr>]  in-process MockPlc (dynamic) на loopback;");
     println!("                   с адресом — подключение к внешнему mock-plc");
     println!("  --addr <addr>    реальный ПЛК (ip:port)");
+    println!("  --field-log [<path>]");
+    println!("                   полевой журнал (TASK15): все операции связи/");
+    println!("                   записи/read-back; без пути — field_log.txt рядом");
+    println!("                   с исполняемым файлом; ротация по размеру");
     println!("  (без флагов)     подключение к configured-адресу по умолчанию");
     println!("  -h, --help       эта справка");
 }
 
 /// Разбор аргументов CLI (anyhow — бинарь, правило 7 `AGENTS.md`).
-fn parse_args() -> anyhow::Result<PlcTarget> {
+/// Возвращает цель подключения и путь полевого журнала (TASK15; `None` —
+/// журнал выключен).
+fn parse_args() -> anyhow::Result<(PlcTarget, Option<PathBuf>)> {
     let mut args = std::env::args().skip(1);
     let mut target: Option<PlcTarget> = None;
+    let mut field_log: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         let slot = |slot: &mut Option<PlcTarget>, value: PlcTarget| -> anyhow::Result<()> {
             if slot.is_some() {
@@ -106,6 +124,17 @@ fn parse_args() -> anyhow::Result<PlcTarget> {
                 let addr = other["--addr=".len()..].to_owned();
                 slot(&mut target, PlcTarget::Plc(Some(addr)))?;
             }
+            // `--field-log [<path>]`: путь — следующий аргумент, если он не
+            // начинается с «-» (иначе — дефолт рядом с исполняемым файлом).
+            "--field-log" => match args.next() {
+                Some(next) if !next.starts_with('-') => {
+                    field_log = Some(PathBuf::from(next));
+                }
+                _ => field_log = Some(FieldLog::default_path()),
+            },
+            other if other.starts_with("--field-log=") => {
+                field_log = Some(PathBuf::from(other["--field-log=".len()..].to_owned()));
+            }
             "-h" | "--help" => {
                 usage();
                 std::process::exit(0);
@@ -113,7 +142,7 @@ fn parse_args() -> anyhow::Result<PlcTarget> {
             other => anyhow::bail!("неизвестный аргумент: {other}"),
         }
     }
-    Ok(target.unwrap_or(PlcTarget::Plc(None)))
+    Ok((target.unwrap_or(PlcTarget::Plc(None)), field_log))
 }
 
 /// Разбор «ip:port» (TASK13: `--mock <addr>` / `--addr <ip:port>`).
@@ -155,6 +184,10 @@ fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Opti
                     "127.0.0.1:0",
                     MockOptions {
                         dynamic: true,
+                        // Локальная отладка write-path (TASK15): in-process
+                        // mock принимает записи 0x4D и эхоит их (дефолт
+                        // MockOptions — false; реальный ПЛК не затрагивается).
+                        accept_writes: true,
                         ..MockOptions::default()
                     },
                 ),
@@ -219,15 +252,21 @@ fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Opti
 /// Tag «Çıkış» шлёт [`AppExit::Success`] (закрытие окна, внутри form_main);
 /// Tag «Otomatik» переключает экран на Otomatik; «Menü» на экране Otomatik —
 /// возврат на FormMain.
+#[allow(clippy::too_many_arguments)] // Bevy-система: ресурсы идут параметрами.
 fn app_ui_system(
     mut contexts: EguiContexts,
     assets: Res<FormMainAssets>,
     mut screen: ResMut<Screen>,
     source: Res<ScreenSource>,
     mut state: ResMut<FormMainState>,
+    mut write_ui: ResMut<WriteUi>,
     mut exit_events: MessageWriter<AppExit>,
     mut fonts_ready: Local<bool>,
 ) {
+    // Полевой журнал (TASK15): смена состояния связи — на любом экране.
+    if let Some(status) = source.plc_status() {
+        write_ui.track_status(&status);
+    }
     if !*fonts_ready {
         // egui::Context::set_fonts вступает в силу со следующего пасса —
         // первый кадр пропускаем, иначе отрисовка упадёт на «font family
@@ -259,7 +298,9 @@ fn app_ui_system(
                 egui::Id::new("otomatik_root"),
                 egui::UiBuilder::new().max_rect(viewport),
             );
-            if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(&mut ui, &source) {
+            if let Some(OtomatikScreenAction::BackToMain) =
+                draw_otomatik_screen(&mut ui, &source, Some(&mut write_ui))
+            {
                 println!("[App] Кнопка «Menü» → возврат на FormMain");
                 *screen = Screen::FormMain;
             }
@@ -281,7 +322,7 @@ fn setup(mut commands: Commands) {
 }
 
 fn main() -> anyhow::Result<()> {
-    let target = parse_args()?;
+    let (target, field_log_path) = parse_args()?;
 
     // Assets проверены до запуска Bevy — иначе чёрный экран без внятной ошибки.
     for relative in [layout::BACKGROUND_ASSET, layout::FLAG_ASSET] {
@@ -293,9 +334,23 @@ fn main() -> anyhow::Result<()> {
     // чтобы in-process `MockPlc` жил всё время работы приложения.
     let (source, mock) = build_screen_source(&target)?;
 
+    // Write-path (TASK15): конфигурация подключения — у поллера (write-path
+    // использует ОТДЕЛЬНОЕ CIP-соединение к тому же адресу; поллер остаётся
+    // READ-ONLY); полевой журнал — `--field-log [path]`.
+    let write_config = match &source {
+        ScreenSource::Live { poller } => poller.config(),
+        ScreenSource::Static(_) => PlcConfig::default(),
+    };
+    let field_log = field_log_path.map(FieldLog::new);
+    if let Some(log) = &field_log {
+        println!("[App] полевой журнал: {}", log.path().display());
+        log.log(FieldOp::Info, "APP", "start", "OK", None);
+    }
+
     let mut app = App::new();
     app.insert_resource(ClearColor(Color::srgb(0.08, 0.08, 0.1)))
         .insert_resource(source)
+        .insert_resource(WriteUi::new(write_config, field_log))
         .add_plugins(
             DefaultPlugins
                 .set(WindowPlugin {

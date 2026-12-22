@@ -39,10 +39,14 @@ use cnc_model::machine::{
     PAR_SETTINGS_ROWS,
 };
 use cnc_model::otomatik::{ButtonStates, OtomatikModel, ProgOp, status_text};
-use cnc_plc::poller::PlcPoller;
+use cnc_plc::poller::{PlcConfig, PlcPoller};
 use cnc_plc::tags::{PlcSnapshot, PlcStatus, RttStats};
 
 use crate::layout::LayoutRect;
+use crate::write_path::{
+    FieldOp, WriteUi, button_write_for, capture_snapshot, execute_button_write, restore_snapshot,
+    write_allowed,
+};
 
 // ---------------------------------------------------------------------------
 // Палитра (эталон v2 — тёмная тема)
@@ -440,6 +444,17 @@ impl ScreenSource {
             Self::Live { poller } => Some(poller.rtt()),
         }
     }
+
+    /// Конфигурация подключения (TASK15: write-path строит отдельное
+    /// CIP-соединение к тому же адресу; поллер остаётся READ-ONLY);
+    /// `None` для [`ScreenSource::Static`].
+    #[must_use]
+    pub fn config(&self) -> Option<PlcConfig> {
+        match self {
+            Self::Static(_) => None,
+            Self::Live { poller } => Some(poller.config()),
+        }
+    }
 }
 
 /// Сборка [`OtomatikModel`] из снимка поллера (TASK13 — склейка cnc-plc →
@@ -645,11 +660,25 @@ fn fmt_num(value: f64) -> String {
 /// Отрисовка всего экрана Otomatik (каждый кадр): строка статуса, таблица
 /// программы, заглушка 3D-превью, панель осей, кнопки. Возвращает
 /// [`OtomatikScreenAction::BackToMain`] при клике «Menü».
+///
+/// `write_ui` (TASK15) — состояние write-path (подтверждение + полевой
+/// журнал + откат). `None` — статический источник (демо/тесты/harness):
+/// клики кнопок только логируются (поведение TASK12/13), записей нет.
 pub fn draw_otomatik_screen(
     ui: &mut egui::Ui,
     source: &ScreenSource,
+    mut write_ui: Option<&mut WriteUi>,
 ) -> Option<OtomatikScreenAction> {
-    let model = source.model();
+    let mut model = source.model();
+
+    // Откат (TASK15): после неудачной записи UI-состояние восстанавливается
+    // к снимку ДО записи (на один кадр; следующий кадр — истина из ПЛК
+    // через поллер).
+    if let Some(wui) = write_ui.as_mut()
+        && let Some(snap) = wui.rollback.take()
+    {
+        restore_snapshot(&mut model, &snap);
+    }
     let mut action = None;
 
     // Фон экрана: непрозрачные прямоугольники вокруг панели «Önizleme 3D» —
@@ -1010,12 +1039,53 @@ pub fn draw_otomatik_screen(
             )
             .clicked();
         if clicked {
-            // В TASK12 кнопки ничего не пишут в ПЛК — только лог (запись
-            // тегов появится вместе с cnc-plc в TASK13).
-            println!(
-                "[Otomatik] Нажата кнопка «{}» ({}), active={}",
-                spec.label, spec.tag, active
-            );
+            // TASK15: клик кнопки — через write-path (предохранители +
+            // подтверждение + запись + read-back). `None` (статический
+            // источник) — только лог, как в TASK13.
+            let write = button_write_for(spec.kind, &model.buttons);
+            let connected = source
+                .plc_status()
+                .is_some_and(|status| write_allowed(&status));
+            match write_ui.as_deref_mut() {
+                None => println!(
+                    "[Otomatik] Нажата кнопка «{}» ({}), active={} — write-path нет (статический источник)",
+                    spec.label, spec.tag, active
+                ),
+                Some(wui) if connected => {
+                    // Запрос подтверждения (модал рисуется ниже).
+                    wui.confirmation.request(write);
+                    if let Some(log) = &wui.log {
+                        log.log(
+                            FieldOp::Info,
+                            write.tag(),
+                            &write.describe(),
+                            "REQUESTED",
+                            None,
+                        );
+                    }
+                    println!(
+                        "[Otomatik] Кнопка «{}»: запрошено подтверждение записи {}",
+                        spec.label,
+                        write.describe()
+                    );
+                }
+                Some(wui) => {
+                    // Предохранитель: связи нет — запись отклонена.
+                    if let Some(log) = &wui.log {
+                        log.log(
+                            FieldOp::Reject,
+                            write.tag(),
+                            &write.describe(),
+                            "NOT_CONNECTED",
+                            None,
+                        );
+                    }
+                    println!(
+                        "[Otomatik] Кнопка «{}»: запись ОТКЛОНЕНА — ПЛК не подключён",
+                        spec.label
+                    );
+                }
+            }
         }
         draw_text(
             ui,
@@ -1036,6 +1106,93 @@ pub fn draw_otomatik_screen(
         TEXT_DIM,
         BUTTON_NOTE_TEXT,
     );
+
+    // --- Модальное подтверждение записи (TASK15, аналог VB FormOnay) -------
+    let mut confirmed: Option<crate::write_path::ButtonWrite> = None;
+    if let Some(wui) = write_ui.as_mut()
+        && let Some(write) = wui.confirmation.pending()
+    {
+        egui::Modal::new(egui::Id::new("write_confirm")).show(ui.ctx(), |ui| {
+            ui.add_space(10.0);
+            ui.strong("Подтверждение записи в ПЛК");
+            ui.add_space(6.0);
+            ui.label(format!("Цель: {}", write.describe()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Записать").clicked() {
+                    confirmed = wui.confirmation.confirm();
+                }
+                if ui.button("Отмена").clicked() {
+                    wui.confirmation.cancel();
+                    if let Some(log) = &wui.log {
+                        log.log(
+                            FieldOp::Cancel,
+                            write.tag(),
+                            &write.describe(),
+                            "USER_CANCEL",
+                            None,
+                        );
+                    }
+                    println!(
+                        "[Otomatik] Подтверждение записи отменено: {}",
+                        write.describe()
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        });
+    }
+
+    // --- Исполнение подтверждённой записи (TASK15) --------------------------
+    if let Some(write) = confirmed
+        && let Some(wui) = write_ui.as_mut()
+    {
+        // Снимок кнопок ДО записи — для отката при ошибке.
+        let snap = capture_snapshot(&model.buttons);
+        match execute_button_write(&wui.config, &write) {
+            Ok(rtt) => {
+                if let Some(log) = &wui.log {
+                    log.log(
+                        FieldOp::Write,
+                        write.tag(),
+                        &write.describe(),
+                        "OK",
+                        Some(rtt),
+                    );
+                    log.log(FieldOp::Read, write.tag(), "read-back", "OK", Some(rtt));
+                }
+                println!(
+                    "[Otomatik] Записано {} — read-back OK ({:.1} ms)",
+                    write.describe(),
+                    rtt.as_secs_f64() * 1000.0
+                );
+            }
+            Err(err) => {
+                // Откат UI-состояния + запись в полевой журнал.
+                wui.rollback = Some(snap);
+                if let Some(log) = &wui.log {
+                    log.log(
+                        FieldOp::Write,
+                        write.tag(),
+                        &write.describe(),
+                        &format!("ERROR: {err}"),
+                        None,
+                    );
+                    log.log(
+                        FieldOp::Rollback,
+                        write.tag(),
+                        &write.describe(),
+                        "RESTORED",
+                        None,
+                    );
+                }
+                println!(
+                    "[Otomatik] ОШИБКА записи {}: {err} — откат выполнен",
+                    write.describe()
+                );
+            }
+        }
+    }
 
     action
 }
@@ -1407,7 +1564,8 @@ mod tests {
         let source = ScreenSource::Static(Box::new(demo_model()));
         let mut action_seen = false;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(ui, &source) {
+            if let Some(OtomatikScreenAction::BackToMain) = draw_otomatik_screen(ui, &source, None)
+            {
                 action_seen = true;
             }
         });
@@ -1424,8 +1582,30 @@ mod tests {
         crate::form_main::setup_fonts(&ctx);
         let source = ScreenSource::Static(Box::<OtomatikModel>::default());
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = draw_otomatik_screen(ui, &source);
+            let _ = draw_otomatik_screen(ui, &source, None);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn draw_otomatik_screen_write_ui_modal_no_panic() {
+        // TASK15: ожидающее подтверждение + Static-источник — модал рисуется,
+        // паник нет (IO не выполняется: подтверждение не нажимается).
+        let ctx = egui::Context::default();
+        crate::form_main::setup_fonts(&ctx);
+        let source = ScreenSource::Static(Box::new(demo_model()));
+        let mut write_ui = WriteUi::new(cnc_plc::poller::PlcConfig::default(), None);
+        write_ui
+            .confirmation
+            .request(crate::write_path::ButtonWrite::AdimBukum(true));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = draw_otomatik_screen(ui, &source, Some(&mut write_ui));
+        });
+        output.textures_delta.clear();
+        // Подтверждение всё ещё ожидает (модал отрисован, кнопок не нажимали).
+        assert_eq!(
+            write_ui.confirmation.pending(),
+            Some(crate::write_path::ButtonWrite::AdimBukum(true))
+        );
     }
 }
