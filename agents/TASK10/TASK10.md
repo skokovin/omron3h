@@ -73,6 +73,129 @@
 
 (заполняет исполнитель)
 
+### 2026-12-22 — модуль `otomatik.rs` (Шаг 1)
+
+1. Прочитаны: `TASK10.md`, `AGENTS.md`, `machine.rs`/`binary_recipe.rs`
+   (контекст), `docs/OTOMATIK_MODE_PARAMS.md`; сверено с READ-ONLY эталоном
+   `/home/user1/omron/217 CNC32R3_5x_NX1_VB/` (только чтение):
+   - `FormOtomatik.vb:212` — `DurmaVar = 256 And BukumData(AktifAdim, PD_OpCode)`;
+   - `FormOtomatik.vb:218-239` — `Select Case (255 And op)`: 1=Büküm, 2=Rolling,
+     4=Delme, 8=Özel, 16=Son, 32=İşlemsiz, **Case Else → LangHata**;
+   - `MainModule.vb:503-542` — `GetStatus`: 12 кодов 0..11, `Select Case` без
+     `Else` (для неизвестного кода результат остаётся пустым).
+2. Создан `crates/cnc-model/src/otomatik.rs` (~580 строк, комментарии на русском,
+   идентификаторы английские):
+   - `ProgOp` (`Bukum|Rolling|Delme|Ozel|Son|NoOp|Error`) + `ProgOp::from_op_code`;
+   - `ProgRow { idx, op, durma, mould_no, l, r, a }` (col 1/2/3/4 строки
+     `BukumData` — № kalıp, ilerleme, döndürme, Büküm Açısı);
+   - `AxisView { name, position, speed_percent, brake }` — 4 оси
+     Araba/Rotasyon/Büküm/Kalıp S/S;
+   - `ButtonStates { otomatik, adim, nc, malafa, mengene }`;
+   - `status_text(code) -> &'static str` — 12 строк `GetStatus`;
+   - `OtomatikModel { program_rows, active_row, axes, status_code, counter,
+     total_counter, cycle_time, buttons }` + `OtomatikModel::from_plc(...)`
+     (6 `Option`-входов, row-major slice) + `Default`.
+   Регистрация в `lib.rs` (`pub mod otomatik;` + re-export типов); крейт
+   остался лёгким (Cargo.toml не менялся: только `thiserror`).
+3. Разбор col 0 строки `BukumData` переиспользует `BukumStep::from_raw_row`
+   (единая реализация извлечения op-code `& 0xFF` / бита durma `& 0x100` —
+   без дублирования логики); строки режутся через `as_chunks::<BUKUM_COLS>()`
+   (требование clippy 1.100: `chunks_exact_to_as_chunks`).
+
+### 2026-12-22 — принятые решения (открытые вопросы закрыты исполнителем)
+
+1. **Операция 0 / неизвестный op-code → `ProgOp::Error`** — как `Case Else →
+   LangHata` в оригинале (0 = пустая строка программы, не «İşlemsiz»).
+2. **`status_text` вне 0..=11 → пустая строка** — faithfully к `GetStatus`
+   (`Select Case` без `Else`). UI (TASK12) покажет пустой статус, как в VB.
+3. **Сигнатура `from_plc` — slice-входы** (`Option<&[f64]>`,
+   `Option<&[bool; BOOL32_LEN]>`): `PlcSnapshot` хранит `Option<Vec<f64>>`/
+   `Option<[bool; 32]>`, вызывающий код (TASK13) передаёт `as_deref()`/
+   `as_ref()`; зависимость cnc-model от cnc-plc НЕ добавляется (крейт автономен).
+4. **Скорость оси при `ParSettings(a,0) <= 0` → 0.0%** (без паники). Вью-модель
+   не возвращает `Result`; `machine::speed_to_percent` остаётся версией с
+   `Result` для кода (не конфликт: приватный `speed_percent` в otomatik.rs).
+5. **`adim_bukum = None` → `adim = false`, `otomatik = true`** — формула
+   `otomatik = !adim` от дефолта (читаемость: «полный автомат по умолчанию»).
+6. **`active_row` клампит в 0..=49** независимо от числа разобранных строк:
+   `AktifAdim` — индекс программы на стороне ПЛК (0..49, инвентарь §B.1);
+   `negative → 0`, `>49 → 49`, `None → 0`.
+7. **`bukum_data = None` → `program_rows` пуст** (инвентарь «пустая/дефолтная
+   строка программы»); обрезанный хвост строки (< 20 элементов) игнорируется,
+   лишние строки сверх 50 отбрасываются; ячейки за границей любого массива →
+   0.0 (никаких паник на неполных данных — тест `partial_data_is_tolerated`).
+8. **Имена осей и тексты статусов — турецкие строки как ДАННЫЕ экрана**
+   («Araba», «Arıza», …); идентификаторы кода строго английские (правило 12).
+9. **`OtomatikModel: Default`** = `from_plc` со всеми `None` — инвариант
+   закреплён тестом `from_plc_all_none_defaults`.
+
+### 2026-12-22 — тесты (Шаг 2) и гейты
+
+10 тестов в `otomatik::tests` (все зелёные):
+    - `prog_op_from_op_code_known_and_unknown` — коды 1/2/4/8/16/32 + прочее;
+    - `program_rows_extract_op_and_durma_bit` — op + бит 256 (durma) через from_plc;
+    - `active_row_clamped_to_program_range` — negative/0/>49/i16::MIN/i16::MAX/None;
+    - `axes_speed_percent_with_zero_base_is_safe` — % при разных базах и базе 0
+      (без паники), короткие массивы;
+    - `buttons_truth_table` — полная таблица adim_bukum × selections[0..2] (16
+      комбинаций) + None-дефолты;
+    - `status_text_all_12_codes` — все 12 кодов + вне диапазона;
+    - `status_and_counters_from_plc_cells` — status/counter/total_counter/cycle_time;
+    - `from_plc_all_none_defaults` — дефолты без паник, равенство с `Default`;
+    - `round_trip_fixed_recipe_rows` — фиксированный рецепт (строки BukumData
+      руками: büküm/rolling/özel/son+durma 272) → модель;
+    - `partial_data_is_tolerated` — обрезок/пустой блок/лишние строки.
+
+    Гейты (все зелёные, 2026-12-22):
+    - `cargo fmt --all -- --check` — OK;
+    - `cargo clippy --all-targets -- -D warnings` — 0 предупреждений (по пути
+      исправлены `chunks_exact_to_as_chunks` (lib) и `identity_op`/`erasing_op`
+      в тестах — хелпер `row_col`);
+    - `cargo test` — все ok: cnc-model 63 (lib; 10 новых) + 2 + 4 (integration),
+      cnc-hmi 14, cnc-plc 46 + 10 (integration) — итого 139 тестов, 0 failed.
+    - `unwrap`/`expect` вне тестов в новом модуле нет (только `unwrap_or*`);
+      `#![forbid(unsafe_code)]` не тронут.
+
+### 2026-12-22 — статус коммита
+
+- Коммит TASK10: см. «Итог» (хэш зафиксирован в следующем коммите протокола —
+  по образцу TASK2/TASK3/TASK8/TASK9.9: хэш не может содержать сам себя).
+- Stage: только `crates/cnc-model/` и `agents/TASK10/`; push НЕ выполнялся.
+- READ-ONLY источники (`/home/user1/omron`, `omron_test`, `ftd`, `p3`) не
+  изменялись.
+
 ## Итог
 
-(заполняет исполнитель)
+Таск выполнен. Добавлено в `cnc-model` (крейт лёгкий, только `thiserror`):
+
+- `crates/cnc-model/src/otomatik.rs` — модель экрана «Otomatik Çalışma»:
+  - типы: `ProgOp` (7 вариантов + `from_op_code`), `ProgRow`, `AxisView`,
+    `ButtonStates`, `OtomatikModel` (+ `Default`);
+  - функции: `OtomatikModel::from_plc` (6 `Option`-входов из `PlcSnapshot`),
+    `status_text` (12 кодов `GetStatus`);
+  - поля модели: `program_rows` (до 50 строк: op/durma/mould_no/l/r/a),
+    `active_row` (клампит 0..=49), `axes[4]` (имя/позиция/скорость %/тормоз),
+    `status_code`, `counter`, `total_counter`, `cycle_time`, `buttons`;
+- `lib.rs`: `pub mod otomatik;` + re-export (`status_text`, `AxisView`,
+  `ButtonStates`, `OtomatikModel`, `ProgOp`, `ProgRow`).
+
+Тесты Шага 2 (10 шт.) — зелёные; гейты: `cargo test` (139 тестов, 0 failed),
+`cargo clippy --all-targets -- -D warnings` (0), `cargo fmt --all -- --check`
+(OK).
+
+**Коммит** (мастер, push НЕ выполнялся):
+- `<HASH>` — TASK10: модель экрана Otomatik (cnc-model)
+  (`crates/cnc-model/src/otomatik.rs` + `lib.rs` + этот протокол);
+- следующий коммит — TASK10: протокол — хэш коммита (по образцу TASK2/TASK3/
+  TASK8/TASK9.9).
+
+Принятые решения — см. Log п. «принятые решения» (9 пунктов: op 0/unknown →
+Error; status_text вне 0..=11 → ""; slice-входы from_plc; скорость 0% при базе
+<= 0; None-дефолты кнопок; клампит active_row 0..=49; пустая программа при
+None; турецкие строки как данные; Default = from_plc(None)).
+
+Открытые вопросы: нет. Замечание на будущее:
+фактическая семантика `AxisStatus(9,5)` (время цикла) и `ParSettings(5,10)`
+(общий счётчик) подтверждена только инвентарём/VB-кодом — проверка на живом
+ПЛК невозможна (станка нет); модель берёт значения как есть.
+

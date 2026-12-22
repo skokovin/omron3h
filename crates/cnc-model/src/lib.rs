@@ -12,6 +12,9 @@
 //! - [`machine`] — размерности подтверждённого NX102-1200, [`machine::BukumStep`]
 //!   (типизированный шаг `BukumData` с lossless round-trip), вью по осям/настройкам/
 //!   выборкам, пересчёт скоростей в проценты;
+//! - [`otomatik`] — модель экрана «Otomatik Çalışma» (FormOtomatik, TASK10):
+//!   [`otomatik::OtomatikModel`]/[`otomatik::ProgOp`]/[`otomatik::status_text`]
+//!   из сырых массивов ПЛК (кнопки, оси, статус, программа);
 //! - [`binary_recipe`] — парсер/кодировщик бинарных рецептов `Rolling/Recipe/*`
 //!   (записи по 6 ASCII-байт, `True`/`False`-исправление legacy-бага `Selections`);
 //! - [`hex_recipe`] — импорт HEX-рецептов `Rolling/Recipe/Recipe hakkı/*`
@@ -32,6 +35,7 @@ pub mod error;
 pub mod hex_recipe;
 pub mod lraclr;
 pub mod machine;
+pub mod otomatik;
 pub mod ybc_csv;
 
 pub use alarm_log::{alarm_log_path, AlarmEntry};
@@ -47,4 +51,5 @@ pub use machine::{
     MANUAL_SETTINGS_DEFAULT_ROWS, PAR_SETTINGS_COLS, PAR_SETTINGS_ROWS, RECIPE_BUKUM_ROWS,
     SETTINGS_COLS, SETTINGS_ROWS,
 };
+pub use otomatik::{status_text, AxisView, ButtonStates, OtomatikModel, ProgOp, ProgRow};
 pub use ybc_csv::{YbcProgram, YbcStep};
