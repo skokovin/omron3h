@@ -96,6 +96,71 @@ Log + Итог в TASK9.9.md; коммит «TASK9.9: логика загруз�
 
 (заполняет исполнитель)
 
+### Ход работы (2026-12-22)
+
+1. **Прочитано перед началом**: TASK9.9.md (протокол), `omron3h/docs/RECIPE_FORMATS.md`
+   (формат бинаря §1, ReadRecipe §1.4, писатели §1.5, уточнения TASK1),
+   `omron_test/agents/TASK4/VB_PROTOCOL_MAP.md` (теги, §2 размеры, §9 Selections),
+   `o_c_omron/KNOWLEDGE_BASE.md` §6 (форматы рецептов). Gap-анализ подтверждён:
+   формат/reader/писатели уже описаны — предмет таска UI-поток, последовательность
+   записей, гейты, read-back, ошибки, HEX-путь, PCAP — действительно не покрыт.
+
+2. **Шаг 1 — UI-поток** (FormReçete.vb 1333 строки прочитан полностью,
+   FormReçete.Designer.vb, FormOnay.vb, FormSeçenek.vb, FormMain.vb, FormOtomatik.vb,
+   FormAyarlar.vb (часть), FormPassword.vb, MainModule.vb, Adresleme.txt):
+   - бинарный рецепт открывает **Button2 «Makineye Yükle»** (FormReçete.vb:701-722)
+     из `FileListBox1` (путь `C:\Rolling\Recipe\` жёстко, :30; FileDialog нет);
+     гейт `SelectedIndex=-1` → MsgBox(496) (:702-706);
+   - кликом: `modelname.nfo` до записи в ПЛК (:715-718) → `ReadRecipe()` (:338-405,
+     синхронно): парсинг рекордов по 6 B, строки 50-199 отбрасываются (`If k < 50`,
+     :362), Settings/Selections (:365-380) → **три массивные записи** BukumData/
+     Settings/Selections (:384/:386/:388, все под `On Error Resume Next`) →
+     `PrgPointer=0` (:390) → UI-успех (:396-401);
+   - read-back нет; гейт reentrancy `ReadFromRecipeEn ∧ ¬Timer3.Enabled` (:339,
+     Timer3=1000 мс); пароля/FormOnay на пути нет (FormOnay живёт только в
+     FormAyarlar.vb:793-800, RefReset); проверка состояния станка отсутствует.
+
+3. **Шаг 2 — полная последовательность записей**: составлена таблица (§3 документа).
+   Проверено grep'ом всех `WriteVariable` по проекту: массивные записи существуют
+   только в ReadRecipe (+ legacy FormReçete1.vb) и FormManuel.vb:232 (ManualAxis
+   one-hot); `AktifAdim` — только чтение (FormOtomatik.vb:476), счётчики/stop-команд
+   при загрузке не пишутся. HEX-путь Button4 (:950-1228) — поэлементная запись
+   Settings[9][0..3] (каждая строка) + BukumData по dispatch opcode, Selections нет;
+   Button12 (3D-CSV) — kalıp HARDCODED=3.
+
+4. **Шаг 3 — гейты/верификация/ошибки/Start**: §4-§8 документа. Ключевое: ошибки
+   записи глушатся, UI показывает успех всегда; HEX-путь без On Error (падает
+   приложение, частичная запись); физический Start — в ПЛК напрямую, HMI-команды
+   старта нет (только `StartEN_psw=1` при старте/Activated, FormMain.vb:36, :291);
+   лестница ПЛК в репозитории отсутствует (`find` по /home/user1/omron — только
+   HMI + PLCDevice.dll) → взаимодействие со Start выведено косвенно; открытый
+   вопрос — сброс `AktifAdim` после загрузки (HMI не сбрасывает).
+
+5. **HEX-рецепты**: путь Button4 описан (§7); отличия от бинарного — таблица.
+
+6. **Покрытие PCAP** (`omron_test/agents/PCAP/analysis.json` разобран python'ом):
+   writes = только StartEN_psw ×5, gun/ay/bugun ×383, BukumData ×10 (поэлементно,
+   значение 1.0). **Дампа момента загрузки НЕТ** — capture-скрипт
+   (`CAPTURE_VB.bat`) предписывал переключать только read-экраны ~15 с. Зафиксировано
+   в §10: фрейминг массивной записи 0x4D неизвестен → для таска загрузки нужен
+   эмпирический тест (mock_plc → стенд).
+
+7. **Расхождения** (§9): VB_PROTOCOL_MAP §2/§14 «BukumData 200×20 на ПЛК» —
+   устарело (PCAP/TASK1: 50×20 = 8000 B, `BukumData[50][0]` → 0x05; уже исправлено
+   в RECIPE_FORMATS «Уточнения TASK1» п.1, в VB_PROTOCOL_MAP не внесено). Остальное
+   согласуется; дополнительно — 9 новых фактов (гейт reentrancy, modelname.nfo до ПЛК, глушение
+   ошибок, отсутствие FormOnay/пароля, падение HEX-пути, мёртвый DataValid/TempRead и др.).
+
+8. **Deliverable**: создан `docs/RECIPE_LOAD_FLOW.md` (поток-диаграмма, таблица
+   записей со ссылками на строки, гейты, read-back, ошибки, HEX, расхождения,
+   PCAP, черновик плана записи для реального станка: 25 чанковых 0x4D + read-back
+   точек + предохранители, стратегии A/B).
+
+9. **Правила соблюдены**: код не менялся; `/home/user1/omron`, `omron_test`, `ftd`,
+   `p3` — только чтение; гейты не прогонялись; `git status` omron3h чист до начала;
+   push не выполнялся.
+
 ## Итог
 
-(заполняет исполнитель)
+(заполняется после коммита — см. следующий пункт)
+
