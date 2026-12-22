@@ -138,9 +138,8 @@ fn usage() {
     println!("                   записи/read-back; без пути — field_log.txt рядом");
     println!("                   с исполняемым файлом; ротация по размеру");
     println!("  --recipe-dir <path>");
-    println!(
-        "                   каталог рецептов экрана Reçete (TASK17; дефолт {DEFAULT_RECIPE_DIR})"
-    );
+    println!("                   каталог рецептов экрана Reçete (TASK17; по умолчанию —");
+    println!("                   assets/recipe рядом с exe/крейтом, затем {DEFAULT_RECIPE_DIR})");
     println!("  --legacy-selections");
     println!("                   запись Selections все-True (старое поведение VB);");
     println!("                   по умолчанию — честно из файла рецепта");
@@ -385,6 +384,7 @@ fn build_screen_source(target: &PlcTarget) -> anyhow::Result<(ScreenSource, Opti
 #[allow(clippy::too_many_arguments)] // Bevy-система: ресурсы идут параметрами.
 fn app_ui_system(
     mut contexts: EguiContexts,
+    window: Single<&Window>,
     assets: Res<FormMainAssets>,
     mut screen: ResMut<Screen>,
     source: Res<ScreenSource>,
@@ -408,6 +408,15 @@ fn app_ui_system(
             *fonts_ready = true;
         }
         return;
+    }
+    // Масштаб UI: дизайн FormMain — 1024×729 точек; растягиваем его на окно
+    // (фикс «окно слишком маленькое»). pixels_per_point = физическая ширина /
+    // 1024; bevy_egui не сбрасывает это значение сам, поэтому оно попадает в
+    // тесселяцию и render-трансформ — весь UI (панели, таблица, шрифты)
+    // масштабируется единообразно и следует за ресайзом окна.
+    if let Ok(ctx) = contexts.ctx_mut() {
+        let scale = (window.physical_width() as f32 / 1024.0).max(0.01);
+        ctx.set_pixels_per_point(scale);
     }
     match *screen {
         Screen::FormMain => {
@@ -538,9 +547,7 @@ fn main() -> anyhow::Result<()> {
     // Экран Reçete (TASK17): каталог рецептов (`--recipe-dir`; дефолт —
     // HMI-ПК станка `C:\Rolling\Recipe`) и режим Selections
     // (`--legacy-selections` — старое поведение VB, иначе честно из файла).
-    let recipe_dir = cli
-        .recipe_dir
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_RECIPE_DIR));
+    let recipe_dir = cli.recipe_dir.unwrap_or_else(layout::default_recipe_dir);
     let selections_mode = if cli.legacy_selections {
         println!("[App] --legacy-selections: Selections все-True (legacy-поведение VB)");
         SelectionsMode::LegacyAllTrue
@@ -563,14 +570,17 @@ fn main() -> anyhow::Result<()> {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: layout::WINDOW_TITLE.to_owned(),
-                        // Клиентская область FormMain: 1024×729. Override масштаба
-                        // 1.0 — чтобы и на HiDPI-экране, и на киоске раскладка была
-                        // одинаковая: egui points == пиксели окна.
-                        resolution: WindowResolution::new(1024, 729)
+                        // Дизайн FormMain — 1024×729 (VB-киоск); окно по умолчанию
+                        // в 3 раза крупнее (3072×2187), UI масштабируется под окно
+                        // через `pixels_per_point` (см. app_ui_system). Override
+                        // масштаба 1.0 — физический размер == resolution, масштаб
+                        // задаёт только наш динамический коэффициент.
+                        resolution: WindowResolution::new(3072, 2187)
                             .with_scale_factor_override(1.0),
-                        // Киоск: без рамки окна и без изменения размера (VB FormBorderStyle.None).
-                        decorations: false,
-                        resizable: false,
+                        // Рамка и ресайз включены (просьба пользователя — растягивание
+                        // за угол); прежний киоск-режим FormBorderStyle.None отключён.
+                        decorations: true,
+                        resizable: true,
                         ..default()
                     }),
                     ..default()

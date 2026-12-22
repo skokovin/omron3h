@@ -67,6 +67,31 @@ pub fn asset_file_path(relative: &str) -> std::path::PathBuf {
     asset_root().join(relative)
 }
 
+/// Каталог рецептов по умолчанию (фикс пустого листа Reçete).
+///
+/// Порядок кандидатов — первый **существующий** каталог:
+/// 1. `assets/recipe` рядом с корнем assets (разработка — каталог крейта;
+///    полевой бандл `cnc-hmi-field` — каталог исполняемого файла). Реальные
+///    рецепты кладутся именно туда (`crates/cnc-hmi/assets/recipe/…`);
+/// 2. `assets/recipes` — вариант имени на случай раскладки;
+/// 3. `C:\Rolling\Recipe` — путь HMI-ПК станка (Windows-киоск).
+///
+/// Если не найден ни один — возвращается первый кандидат (путь разработки), а экран
+/// Reçete покажет `dir_error` (битый/недоступный каталог не роняет UI).
+#[must_use]
+pub fn default_recipe_dir() -> std::path::PathBuf {
+    let candidates = [
+        asset_root().join("assets").join("recipe"),
+        asset_root().join("assets").join("recipes"),
+        std::path::PathBuf::from(r"C:\Rolling\Recipe"),
+    ];
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_dir())
+        .unwrap_or(&candidates[0])
+        .clone()
+}
+
 /// Прямоугольник виджета в координатах клиентской области (пиксели).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutRect {
@@ -512,5 +537,22 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(exits, vec!["Çıkış"]);
+    }
+
+    #[test]
+    fn default_recipe_dir_points_at_assets_recipe() {
+        // Фикс пустого листа Reçete: по умолчанию рецепты читаются из
+        // `assets/recipe` (рядом с крейтом в dev / рядом с exe в бандле), а не
+        // из виндового `C:\Rolling\Recipe` (на Linux его нет → пустой список).
+        // Виндовый фолбэк на Linux никогда не существует, поэтому резолв в
+        // dev-окружении детерминированно даёт путь крейта.
+        let dir = default_recipe_dir();
+        let expected = asset_root().join("assets").join("recipe");
+        assert_eq!(dir, expected);
+        assert!(
+            dir.is_dir(),
+            "assets/recipe должен существовать (рецепты пользователя): {}",
+            dir.display()
+        );
     }
 }
