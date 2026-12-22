@@ -14,6 +14,8 @@ name = "cnc-hmi"
 path = "src/main.rs"
 
 [dependencies]
+# Модель экрана Otomatik (TASK10): OtomatikModel/ProgOp/ButtonStates (TASK12).
+cnc-model = { path = "../cnc-model" }
 # Кодеры jpeg/bmp для assets интерфейса (в default-фичах Bevy их нет).
 bevy = { version = "0.20.1", features = ["jpeg", "bmp"] }
 # Строкая пин-версия проверенного стека (ftd): 0.43.1, а не 0.43.2 (TASK6).

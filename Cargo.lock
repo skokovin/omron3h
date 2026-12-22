@@ -2260,6 +2260,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "cnc-model",
 ]
 
 [[package]]

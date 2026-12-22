@@ -101,8 +101,10 @@ fn log_button_click(spec: &ButtonSpec) {
 
 /// Диспетчер действия кнопки по её Tag (TASK7): Tag «Çıkış» → штатное
 /// завершение приложения (`AppExit::Success`, окно закрывается, процесс
-/// завершается без зависаний — AppExit обрабатывает Bevy). Остальные теги
-/// → `None`: кнопка инертна (клик только логируется; действия — будущие таски).
+/// завершается без зависаний — AppExit обрабатывает Bevy). Tag «Otomatik»
+/// (TASK12) обрабатывается вызывающей стороной (main.rs: переход на экран
+/// Otomatik). Остальные теги → `None`: кнопка инертна (клик только
+/// логируется; действия — будущие таски).
 ///
 /// Примечание: в Bevy 0.20 `AppExit` — сообщение, поэтому используется
 /// `MessageWriter::write` (аналог `EventWriter::send` до 0.20; тот же приём
@@ -163,14 +165,16 @@ fn draw_language_button(
 }
 
 /// Отрисовка всего экрана FormMain (вызывается каждый кадр).
-/// Возвращает id последней нажатой кнопки (None — кнопок не нажимали).
-/// Tag «Çıkış» через [`layout::button_action`] даёт действие Exit:
-/// отправляется [`AppExit::Success`] (штатное закрытие окна и процесса).
+/// Возвращает спек последней нажатой кнопки (None — кнопок не нажимали):
+/// по `tag` вызывающая сторона (main.rs) диспетчирует навигацию
+/// (например, Tag «Otomatik» → экран Otomatik, TASK12). Tag «Çıkış»
+/// через [`layout::button_action`] даёт действие Exit: отправляется
+/// [`AppExit::Success`] (штатное закрытие окна и процесса) уже здесь.
 pub fn draw_form_main(
     contexts: &mut EguiContexts,
     assets: &FormMainAssets,
-    mut exit_events: MessageWriter<AppExit>,
-) -> Option<&'static str> {
+    exit_events: &mut MessageWriter<AppExit>,
+) -> Option<ButtonSpec> {
     // Дескрипторы текстур для egui (Strong — удерживают assets живыми).
     let background_texture =
         contexts.add_image(EguiTextureHandle::Strong(assets.background.clone()));
@@ -193,22 +197,22 @@ pub fn draw_form_main(
         .image(background_texture, viewport, FULL_UV, egui::Color32::WHITE);
 
     // Правая панель: 10 кнопок 314×64 (x=642, y=16+70·n).
-    let mut clicked = None;
+    let mut clicked: Option<ButtonSpec> = None;
     for spec in layout::panel_buttons() {
-        if let Some(id) = draw_panel_button(&mut ui, &spec) {
+        if draw_panel_button(&mut ui, &spec).is_some() {
             log_button_click(&spec);
-            dispatch_button_action(spec.tag, &mut exit_events);
-            clicked = Some(id);
+            dispatch_button_action(spec.tag, exit_events);
+            clicked = Some(spec);
         }
     }
 
     // Кнопки языков (Button11 «български» скрыт в VB — не рисуем).
     // Их теги («1»/«2»/«3») → None: смена языка — будущий таск.
     for spec in layout::language_buttons() {
-        if let Some(id) = draw_language_button(&mut ui, &spec, flag_texture) {
+        if draw_language_button(&mut ui, &spec, flag_texture).is_some() {
             log_button_click(&spec);
-            dispatch_button_action(spec.tag, &mut exit_events);
-            clicked = Some(id);
+            dispatch_button_action(spec.tag, exit_events);
+            clicked = Some(spec);
         }
     }
 

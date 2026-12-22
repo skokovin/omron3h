@@ -79,6 +79,11 @@ impl LayoutRect {
     pub const fn bottom(self) -> f32 {
         self.y + self.height
     }
+
+    /// Центр прямоугольника: (x + width / 2, y + height / 2).
+    pub const fn center(self) -> (f32, f32) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
 }
 
 /// Кнопка разметки FormMain.
@@ -193,23 +198,33 @@ pub fn language_buttons() -> [ButtonSpec; 3] {
 // Действия кнопок (TASK7): чистое отображение Tag → действие.
 // ---------------------------------------------------------------------------
 
-/// Tag кнопки «Çıkış» (Button1) — единственный тег с действием на данный момент.
+/// Tag кнопки «Çıkış» (Button1) — штатное завершение приложения.
 pub const EXIT_BUTTON_TAG: &str = "Çıkış";
 
-/// Действие кнопки FormMain. Пока единственное — штатное завершение приложения
-/// (`AppExit::Success`); действия остальных кнопок появятся в будущих тасках.
+/// Tag кнопки «Otomatik Çalışma» (Button2) — переход на экран Otomatik
+/// (TASK12).
+pub const OTOMATIK_BUTTON_TAG: &str = "Otomatik";
+
+/// Действие кнопки FormMain. Два действия: штатное завершение приложения
+/// (`AppExit::Success`) и переход на экран Otomatik (TASK12); действия
+/// остальных кнопок появятся в будущих тасках.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainButtonAction {
     /// Закрыть окно и завершить приложение.
     Exit,
+    /// Открыть экран «Otomatik Çalışma» (TASK12).
+    OpenOtomatik,
 }
 
 /// Отображение Tag кнопки (VB Tag) в действие.
-/// Tag «Çıkış» → [`MainButtonAction::Exit`], все остальные теги (9 кнопок
-/// панели и языковые «1»/«2»/«3») → `None` — кнопка инертна (клик только логируется).
+/// Tag «Çıkış» → [`MainButtonAction::Exit`], тег «Otomatik» →
+/// [`MainButtonAction::OpenOtomatik`], все остальные теги (8 кнопок панели
+/// и языковые «1»/«2»/«3») → `None` — кнопка инертна (клик только логируется).
 pub fn button_action(tag: &str) -> Option<MainButtonAction> {
     if tag == EXIT_BUTTON_TAG {
         Some(MainButtonAction::Exit)
+    } else if tag == OTOMATIK_BUTTON_TAG {
+        Some(MainButtonAction::OpenOtomatik)
     } else {
         None
     }
@@ -395,9 +410,8 @@ mod tests {
 
     #[test]
     fn button_action_none_for_other_panel_tags() {
-        // Остальные 9 тегов панели — инертные кнопки (действие появится позже).
+        // Остальные 8 тегов панели — инертные кнопки (действие появится позже).
         for tag in [
-            "Otomatik",
             "Manuel",
             "Büküm Ayarları",
             "Reçete",
@@ -409,6 +423,17 @@ mod tests {
         ] {
             assert_eq!(button_action(tag), None, "тег панели: {}", tag);
         }
+    }
+
+    #[test]
+    fn button_action_otomatik_opens_screen() {
+        // Tag «Otomatik» (Button2, TASK12) — переход на экран Otomatik.
+        assert_eq!(
+            button_action(OTOMATIK_BUTTON_TAG),
+            Some(MainButtonAction::OpenOtomatik)
+        );
+        // Теги не совпадают с тегом выхода.
+        assert_ne!(OTOMATIK_BUTTON_TAG, EXIT_BUTTON_TAG);
     }
 
     #[test]
