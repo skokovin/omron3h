@@ -184,7 +184,7 @@
 (OK).
 
 **Коммит** (мастер, push НЕ выполнялся):
-- `<HASH>` — TASK10: модель экрана Otomatik (cnc-model)
+- `1dafd90` — TASK10: модель экрана Otomatik (cnc-model)
   (`crates/cnc-model/src/otomatik.rs` + `lib.rs` + этот протокол);
 - следующий коммит — TASK10: протокол — хэш коммита (по образцу TASK2/TASK3/
   TASK8/TASK9.9).
