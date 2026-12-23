@@ -9,7 +9,9 @@
 ```
 cnc-hmi-field/
 ├── cnc-hmi.exe              приложение (запускать из этой папки)
+├── RUN_FIELD.bat            лаунчер: запуск с --field-write --field-log (TASK19)
 ├── CAPTURE.bat              сетевой каптур NX102 (pktmon; от администратора)
+├── INSTRUCTION_TECHNICIAN.md   инструкция техника (EN) + _TR.md (TR)
 ├── assets/                  ресурсы интерфейса (фон, флаг) + assets/recipe/
 │                            (рецепты) — НЕ удалять
 ├── README.md                этот файл
@@ -19,13 +21,20 @@ cnc-hmi-field/
 
 Папку переносить **целиком** (`assets/` обязателен рядом с exe).
 
+**Для техника** основной документ — `INSTRUCTION_TECHNICIAN.md` (EN) /
+`INSTRUCTION_TECHNICIAN_TR.md` (TR): сценарий «рецепт → Makineye Yükle →
+Otomatik → физический Start» с каптуром сети. README и чек-лист — подробности.
+
 ## Режимы запуска
 
 **По умолчанию приложение работает READ-ONLY** — только чтение состояния
 ПЛК и мониторинг (таблица программы, оси, 3D-превью). Записи в ПЛК
 невозможны ни при каких действиях оператора.
 
-Запуск: двойной клик по `cnc-hmi.exe` либо из командной строки:
+Запуск: двойной клик по `RUN_FIELD.bat` (эквивалент команды ниже —
+рекомендуемый способ для техника) либо `cnc-hmi.exe --field-write
+--field-log field_log.txt` из командной строки. Для режима read-only —
+двойной клик по `cnc-hmi.exe` без параметров.
 
 ```
 cnc-hmi.exe [--field-log field_log.txt]

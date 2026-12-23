@@ -7,6 +7,11 @@
 #   - CAPTURE.bat            — сетевой каптур pktmon (TASK18; как
 #                             omron_test/CAPTURE_VB.bat: запуск от админа,
 #                             nx102_capture.etl -> nx102_capture.pcapng);
+#   - RUN_FIELD.bat          — лаунчер полевого запуска (TASK19):
+#                             cnc-hmi.exe --field-write --field-log;
+#   - INSTRUCTION_TECHNICIAN.md / _TR.md — инструкция техника (EN/TR,
+#                             TASK19; сценарий: рецепт -> Makineye Yükle ->
+#                             Otomatik -> физический Start, с каптуром);
 #   - BUILD_ON_SITE.md       — вместо exe, если кросс-сборка недоступна
 #     (fallback: инструкция сборки на месте);
 #   - README.md              — docs/FIELD_README.md (флаги, режимы, журнал);
@@ -87,6 +92,9 @@ fi
 cp "$REPO/docs/FIELD_README.md" "$STAGE/cnc-hmi-field/README.md"
 cp "$REPO/docs/FIELD_TEST_CHECKLIST.md" "$STAGE/cnc-hmi-field/"
 cp "$REPO/scripts/CAPTURE.bat" "$STAGE/cnc-hmi-field/CAPTURE.bat"
+cp "$REPO/scripts/RUN_FIELD.bat" "$STAGE/cnc-hmi-field/RUN_FIELD.bat"
+cp "$REPO/docs/INSTRUCTION_TECHNICIAN.md" "$STAGE/cnc-hmi-field/"
+cp "$REPO/docs/INSTRUCTION_TECHNICIAN_TR.md" "$STAGE/cnc-hmi-field/"
 : > "$STAGE/cnc-hmi-field/field_log.txt"
 
 # --- Рецепты (TASK18): если папка recipes есть в крейте — кладём в бандл,
